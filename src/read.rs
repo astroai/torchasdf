@@ -1,0 +1,504 @@
+//! Reads parts of arrays.
+
+use std::cell::RefCell;
+use std::ops::Range;
+use std::sync::Arc;
+
+use bolide_base::recent::Recent;
+use bolide_base::{Array, DType, Error, Result, pool, stores};
+use bolide_codecs::{Buffer, Decoder, lz4};
+use bolide_gather::{Block, Encoding, Gather, Goal, Origin, each_part, swap};
+use md5::{Digest, Md5};
+
+use crate::array::{Description, Place, Type, inline_bytes, room};
+use crate::blocks::{Codec, Layout, Piece};
+
+/// A thread reads about so many bytes at a time.
+const PART: usize = 1 << 20;
+/// To find a run of numbers takes about as long as to copy so many bytes.
+const RUN: usize = 256;
+
+/// A file with what is known about it.
+pub struct Open {
+    pub origin: Arc<dyn Origin>,
+    pub layout: Arc<Layout>,
+    pub unpacked: Arc<Unpacked>,
+}
+
+/// Pieces that were unpacked, by the numbers of their block and of the piece.
+pub type Unpacked = Recent<(u32, u32), Arc<Array>>;
+
+/// Some indices of an axis. `step` counts from the one to the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Axis {
+    pub start: u64,
+    pub count: usize,
+    pub step: u64,
+}
+
+/// What somebody wants of one array: boxes of the same shape, one behind the other in memory.
+pub struct Wanted<'a> {
+    pub of: &'a Description,
+    pub boxes: Vec<Vec<Axis>>,
+    /// The shape of all boxes together.
+    pub shape: Vec<usize>,
+}
+
+/// The bytes of a box in the unpacked block. In memory they follow each other: a run for each index of the last axis,
+/// and that for each index of the one before, and so on.
+#[derive(Clone, Debug)]
+struct Runs {
+    first: i64,
+    /// How many, and the bytes from one to the next.
+    axes: Vec<(usize, i64)>,
+    run: usize,
+    /// No run is shorter in memory.
+    size: usize,
+}
+
+impl Runs {
+    /// None if there is nothing in the box. All its indices have to be within the array.
+    fn of(array: &Description, wanted: &[Axis]) -> Option<Runs> {
+        let size = array.of.size();
+        if size == 0 || wanted.iter().any(|axis| axis.count == 0) {
+            return None;
+        }
+        let mut runs = Runs { first: array.offset as i64, axes: vec![], run: size, size };
+        for (axis, &stride) in wanted.iter().zip(&array.strides).rev() {
+            runs.first += axis.start as i64 * stride;
+            let stride = axis.step as i64 * stride;
+            match runs.axes.last_mut() {
+                _ if axis.count == 1 => {}
+                None if stride == runs.run as i64 => runs.run *= axis.count,
+                Some((count, inner)) if *inner > 0 && stride == *count as i64 * *inner => *count *= axis.count,
+                _ => runs.axes.push((axis.count, stride)),
+            }
+        }
+        runs.axes.reverse();
+        Some(runs)
+    }
+
+    /// All bytes in memory.
+    fn len(&self) -> usize {
+        self.axes.iter().fold(self.run, |all, axis| all * axis.0)
+    }
+
+    /// The first byte, and the one behind the last.
+    fn extent(&self) -> Range<i64> {
+        let (mut low, mut high) = (self.first, self.first + self.run as i64);
+        for &(count, stride) in &self.axes {
+            let far = (count as i64 - 1) * stride;
+            if far < 0 { low += far } else { high += far }
+        }
+        low..high
+    }
+
+    /// Whether the bytes in memory are in the same order as in the block.
+    fn is_in_order(&self) -> bool {
+        let mut inner = self.run as i64;
+        self.axes.iter().rev().all(|&(count, stride)| {
+            let is_wider = stride >= inner;
+            inner += (count as i64 - 1) * stride;
+            is_wider
+        })
+    }
+
+    /// How many bytes in memory are from before a place in the block, if they are in order.
+    fn before(&self, place: i64) -> usize {
+        let mut left = place - self.first;
+        let mut inner = self.len();
+        let mut bytes = 0;
+        for &(count, stride) in &self.axes {
+            if left <= 0 {
+                return bytes;
+            }
+            inner /= count;
+            let i = (left / stride).min(count as i64 - 1);
+            bytes += i as usize * inner;
+            left -= i * stride;
+        }
+        bytes + left.clamp(0, self.run as i64) as usize
+    }
+
+    /// Smaller ones in the same order, for the threads.
+    fn split(self, parts: &mut Vec<Runs>) {
+        let len = self.len();
+        if len / self.run * RUN + len <= PART {
+            return parts.push(self);
+        }
+        let (mut first, mut second) = (self.clone(), self);
+        match (first.axes.first_mut(), second.axes.first_mut()) {
+            (Some(one), Some(other)) => {
+                one.0 = other.0 / 2;
+                other.0 -= one.0;
+                second.first += one.0 as i64 * one.1;
+                for half in [&mut first, &mut second] {
+                    if half.axes[0].0 == 1 {
+                        half.axes.remove(0);
+                    }
+                }
+            }
+            _ => {
+                let elements = first.run / first.size;
+                if elements == 1 {
+                    return parts.push(first);
+                }
+                first.run = elements / 2 * first.size;
+                second.run -= first.run;
+                second.first += first.run as i64;
+            }
+        }
+        first.split(parts);
+        second.split(parts);
+    }
+
+    /// Copy what is in `bytes`, which are those of the block from `start` on. `out` has the bytes in memory from
+    /// `skipped` on.
+    fn copy(&self, bytes: &[u8], start: u64, out: &mut [u8], skipped: usize) {
+        let inner = self.len();
+        let extent = self.extent();
+        let is_all = extent.start >= start as i64 && extent.end <= start as i64 + bytes.len() as i64;
+        let mut copy = Copy { bytes, start: start as i64, out, skipped, run: self.run, is_all };
+        copy.visit(&self.axes, self.first, 0, inner);
+    }
+}
+
+struct Copy<'a> {
+    bytes: &'a [u8],
+    start: i64,
+    out: &'a mut [u8],
+    skipped: usize,
+    run: usize,
+    /// Whether all runs are in the bytes.
+    is_all: bool,
+}
+
+impl Copy<'_> {
+    /// `len` are the bytes in memory of what these axes have, and `to` is where the first of them belongs.
+    fn visit(&mut self, axes: &[(usize, i64)], from: i64, to: usize, len: usize) {
+        let from_start = from - self.start;
+        let Some((&(count, stride), others)) = axes.split_first() else {
+            let low = from_start.max(0);
+            let high = (from_start + self.run as i64).min(self.bytes.len() as i64);
+            if low < high {
+                let to = to + (low - from_start) as usize - self.skipped;
+                let bytes = &self.bytes[low as usize..high as usize];
+                self.out[to..to + bytes.len()].copy_from_slice(bytes);
+            }
+            return;
+        };
+        let inner = len / count;
+        let mut range = 0..count;
+        if !self.is_all {
+            // Only bytes that are in order come in several pieces, so the strides are positive here.
+            let extent = others.iter().fold(self.run as i64, |all, axis| all + (axis.0 as i64 - 1) * axis.1);
+            let low = (-from_start - extent).div_euclid(stride) + 1;
+            let high = (self.bytes.len() as i64 - from_start - 1).div_euclid(stride) + 1;
+            range = low.clamp(0, count as i64) as usize..high.clamp(0, count as i64) as usize;
+        }
+        // Single numbers with others between them. Those that are in two pieces are not among them.
+        if others.is_empty() && stride >= self.run as i64 && matches!(self.run, 1 | 2 | 4 | 8) {
+            let last = self.bytes.len() as i64 - self.run as i64;
+            let is_in = |i: usize| (0..=last).contains(&(from_start + i as i64 * stride));
+            while !range.is_empty() && !is_in(range.start) {
+                self.visit(&[], from + range.start as i64 * stride, to + range.start * inner, inner);
+                range.start += 1;
+            }
+            while !range.is_empty() && !is_in(range.end - 1) {
+                range.end -= 1;
+                self.visit(&[], from + range.end as i64 * stride, to + range.end * inner, inner);
+            }
+            if range.is_empty() {
+                return;
+            }
+            let bytes = &self.bytes[(from_start + range.start as i64 * stride) as usize..];
+            let to = to + range.start * inner - self.skipped;
+            let out = &mut self.out[to..to + range.len() * inner];
+            return match self.run {
+                1 => pick::<1>(bytes, stride as usize, out),
+                2 => pick::<2>(bytes, stride as usize, out),
+                4 => pick::<4>(bytes, stride as usize, out),
+                _ => pick::<8>(bytes, stride as usize, out),
+            };
+        }
+        for i in range {
+            self.visit(others, from + i as i64 * stride, to + i * inner, inner);
+        }
+    }
+}
+
+/// Copy the first `N` bytes of each step.
+fn pick<const N: usize>(bytes: &[u8], step: usize, out: &mut [u8]) {
+    for (bytes, out) in bytes.chunks(step).zip(out.as_chunks_mut::<N>().0) {
+        *out = *bytes.first_chunk().expect("the last number is in the bytes");
+    }
+}
+
+/// Cut memory into pieces of these lengths.
+fn cut(mut rest: &mut [u8], lens: impl Iterator<Item = usize>) -> impl Iterator<Item = &mut [u8]> {
+    lens.map(move |len| rest.split_off_mut(..len).expect("the pieces are as long as the whole"))
+}
+
+/// Read all that is wanted, each into an array of its own. What lies in the same piece of a block is unpacked once.
+pub fn read(open: &Open, wanted: &[Wanted]) -> Result<Vec<Array>> {
+    let mut arrays = vec![];
+    for one in wanted {
+        let Type::One { kind, .. } = one.of.of else {
+            return Err(Error::Argument("records are read field by field".into()));
+        };
+        arrays.push(room(kind, &one.shape)?);
+    }
+    let mut takes = vec![];
+    for (one, array) in wanted.iter().zip(&mut arrays) {
+        let out = array.bytes_mut();
+        if out.is_empty() {
+            continue;
+        }
+        let runs: Vec<Runs> = one.boxes.iter().filter_map(|wanted| Runs::of(one.of, wanted)).collect();
+        let number = match one.of.place {
+            Place::Block(number) => number,
+            Place::Inline(data) => {
+                let bytes = inline_bytes(&open.layout.tree, data, &one.of.of, &one.of.shape)?;
+                let lens = runs.iter().map(Runs::len);
+                for (runs, out) in runs.iter().zip(cut(out, lens)) {
+                    runs.copy(&bytes, 0, out, 0);
+                }
+                continue;
+            }
+        };
+        if open.layout.blocks[number].codec()? == Codec::Plain {
+            read_plain(open, number, one.of, runs, out)?;
+            continue;
+        }
+        let pieces = open.layout.pieces(&*open.origin, number)?;
+        let lens = runs.iter().map(Runs::len);
+        for (runs, out) in runs.iter().zip(cut(out, lens)) {
+            if runs.is_in_order() {
+                take(number, &pieces, runs, out, &mut takes);
+            } else {
+                read_mixed(open, number, &pieces, runs, out)?;
+            }
+        }
+    }
+    read_packed(open, takes)?;
+    for (one, array) in wanted.iter().zip(&mut arrays) {
+        let is_plain = match one.of.place {
+            Place::Block(number) => open.layout.blocks[number].codec()? == Codec::Plain,
+            Place::Inline(_) => true,
+        };
+        if let (false, Some(word)) = (is_plain, swapped(one.of)) {
+            let parts = array.bytes_mut().chunks_mut(PART).collect();
+            pool::run_each(parts, pool::available(), |part| {
+                swap(part, Some(word));
+                Ok::<_, Error>(())
+            })?;
+        }
+    }
+    Ok(arrays)
+}
+
+/// The size of words whose bytes this machine has in the other order.
+fn swapped(array: &Description) -> Option<usize> {
+    match array.of {
+        Type::One { kind, is_big } if kind.word() > 1 && is_big != cfg!(target_endian = "big") => Some(kind.word()),
+        _ => None,
+    }
+}
+
+/// From a block that is not packed.
+fn read_plain(open: &Open, number: usize, array: &Description, runs: Vec<Runs>, out: &mut [u8]) -> Result<()> {
+    let at = open.layout.blocks[number].at;
+    let word = swapped(array);
+    let mut parts = vec![];
+    runs.into_iter().for_each(|runs| runs.split(&mut parts));
+    // Whether the numbers should go past the caches of the processor, which are too small for a long array.
+    let is_past = stores::pays(out);
+    let lens = parts.iter().map(Runs::len);
+    let jobs = parts.iter().zip(cut(out, lens)).collect();
+    let ask = |i: usize| _ = gather(&open.origin, at, &parts[i], word, Goal::Ask);
+    each_part(jobs, PART, pool::available(), ask, |(part, out)| {
+        let goal = if is_past { Goal::Past(out) } else { Goal::Read(out) };
+        gather(&open.origin, at, part, word, goal)
+    })
+}
+
+/// Read runs, or ask for them.
+fn gather(origin: &Arc<dyn Origin>, at: u64, runs: &Runs, swapped: Option<usize>, goal: Goal) -> Result<()> {
+    // Places are counted in numbers if they can be, because that is quicker than in bytes.
+    let size = runs.size as i64;
+    let is_even = size <= 16 && runs.axes.iter().all(|axis| axis.1 % size == 0);
+    let unit = if is_even { size } else { 1 };
+    let mut gather = Gather::new(origin, Encoding::Plain { size: unit as usize, swapped }, goal);
+    let run = runs.run / unit as usize;
+    // The blocks of a gather go forward. What goes backward becomes a block for each step.
+    let mut blocks = vec![(runs.first, 0)];
+    let mut len = run;
+    let mut repeats = vec![];
+    for &(count, stride) in runs.axes.iter().rev() {
+        if stride > 0 {
+            repeats.push((count, (stride / unit) as u64, len));
+        } else {
+            let steps = |(first, to)| (0..count).map(move |i| (first + i as i64 * stride, to + i * len));
+            blocks = blocks.into_iter().flat_map(steps).collect();
+        }
+        len *= count;
+    }
+    for (first, to) in blocks {
+        let mut block = Block::run(at + first as u64, 0, to, run);
+        repeats.iter().for_each(|&(count, from, to)| block.repeat(count, from, to));
+        gather.add(block)?;
+    }
+    gather.finish()
+}
+
+/// Runs that need something from a piece, and the memory for that.
+struct Take<'a> {
+    block: usize,
+    number: usize,
+    piece: Piece,
+    runs: Runs,
+    out: &'a mut [u8],
+    /// The bytes of the runs in memory that are from pieces before.
+    skipped: usize,
+}
+
+/// Find the pieces that have something of the runs.
+fn take<'a>(block: usize, pieces: &[Piece], runs: &Runs, mut out: &'a mut [u8], takes: &mut Vec<Take<'a>>) {
+    let Range { start, end } = runs.extent();
+    let mut skipped = 0;
+    let first = pieces.partition_point(|piece| ((piece.first + piece.size) as i64) <= start);
+    for (number, &piece) in pieces.iter().enumerate().skip(first) {
+        if piece.first as i64 >= end {
+            break;
+        }
+        let until = runs.before((piece.first + piece.size) as i64);
+        let part = out.split_off_mut(..until - skipped).expect("the pieces have all bytes");
+        if !part.is_empty() {
+            takes.push(Take { block, number, piece, runs: runs.clone(), out: part, skipped });
+        }
+        skipped = until;
+    }
+}
+
+fn read_packed(open: &Open, mut takes: Vec<Take>) -> Result<()> {
+    takes.sort_by_key(|take| (open.layout.blocks[take.block].at, take.number));
+    let mut jobs: Vec<Vec<Take>> = vec![];
+    for take in takes {
+        match jobs.last_mut() {
+            Some(job) if (job[0].block, job[0].number) == (take.block, take.number) => job.push(take),
+            _ => jobs.push(vec![take]),
+        }
+    }
+    let ranges: Vec<_> = jobs.iter().map(|job| job[0].piece.at..job[0].piece.at + job[0].piece.used).collect();
+    let bytes = ranges.iter().map(|range| range.end - range.start).sum::<u64>() / ranges.len().max(1) as u64;
+    let ask = |i: usize| open.origin.prepare(ranges[i].clone());
+    each_part(jobs, bytes as usize, pool::available(), ask, |job| unpack_for(open, job))
+}
+
+thread_local! {
+    /// Memory that the next piece needs as well.
+    static ROOM: RefCell<(Decoder, Vec<u8>, Buffer)> = RefCell::default();
+}
+
+/// Unpack a piece for all who want something of it.
+fn unpack_for(open: &Open, mut job: Vec<Take>) -> Result<()> {
+    let (block, number, piece) = (job[0].block, job[0].number, job[0].piece);
+    let codec = open.layout.blocks[block].codec()?;
+    let size = piece.size as usize;
+    let key = (block as u32, number as u32);
+    if let Some(known) = open.unpacked.get(key) {
+        give(known.bytes(), piece, &mut job);
+        return Ok(());
+    }
+    ROOM.with_borrow_mut(|(decoder, packed, buffer)| {
+        let range = piece.at..piece.at + piece.used;
+        let packed = match open.origin.view(range) {
+            Some(bytes) => bytes,
+            None => {
+                packed.clear();
+                packed.try_reserve(piece.used as usize).map_err(|_| Error::Memory("there is no room".into()))?;
+                packed.resize(piece.used as usize, 0);
+                open.origin.read_at(packed, piece.at)?;
+                packed
+            }
+        };
+        // Somebody wants all of it.
+        if let Some(i) = job.iter().position(|take| take.out.len() == size) {
+            let whole = job.swap_remove(i);
+            unpack(decoder, codec, packed, whole.out)?;
+            give(whole.out, piece, &mut job);
+            return Ok(());
+        }
+        // A piece of LZ4 takes less than a millisecond, and most are needed once. The others take much longer.
+        if codec != Codec::Lz4 || open.unpacked.was_seen(key) {
+            let mut bytes = Array::new(DType::UInt8, &[size])?;
+            unpack(decoder, codec, packed, bytes.bytes_mut())?;
+            give(bytes.bytes(), piece, &mut job);
+            open.unpacked.keep(key, Arc::new(bytes), size, true);
+            return Ok(());
+        }
+        let bytes = buffer.sized(size)?;
+        unpack(decoder, codec, packed, bytes)?;
+        give(bytes, piece, &mut job);
+        Ok(())
+    })
+}
+
+fn give(bytes: &[u8], piece: Piece, job: &mut [Take]) {
+    for take in job {
+        take.runs.copy(bytes, piece.first, take.out, take.skipped);
+    }
+}
+
+fn unpack(decoder: &mut Decoder, codec: Codec, packed: &[u8], out: &mut [u8]) -> Result<()> {
+    let len = match codec {
+        Codec::Plain => return Err(Error::Argument("this block is not packed".into())),
+        Codec::Zlib => decoder.zlib(packed, out)?,
+        Codec::Bzip2 => decoder.bzip2(packed, out)?,
+        Codec::Lz4 => lz4(packed, out)?,
+    };
+    if len != out.len() {
+        return Err(Error::File("the file is damaged: a block has fewer bytes than it says".into()));
+    }
+    Ok(())
+}
+
+/// Runs whose bytes are in another order in the block, such as those of an array that has its columns one after the
+/// other. All of their pieces are unpacked first.
+fn read_mixed(open: &Open, number: usize, pieces: &[Piece], runs: &Runs, out: &mut [u8]) -> Result<()> {
+    let extent = runs.extent();
+    let len = (extent.end - extent.start) as usize;
+    let mut bytes = Array::new(DType::UInt8, &[len])?;
+    let mut takes = vec![];
+    let all = Runs { first: extent.start, axes: vec![], run: len, size: 1 };
+    take(number, pieces, &all, bytes.bytes_mut(), &mut takes);
+    read_packed(open, takes)?;
+    let mut parts = vec![];
+    runs.clone().split(&mut parts);
+    let lens = parts.iter().map(Runs::len);
+    let jobs = parts.iter().zip(cut(out, lens)).collect();
+    pool::run_each(jobs, pool::available(), |(part, out)| {
+        part.copy(bytes.bytes(), extent.start as u64, out, 0);
+        Ok(())
+    })
+}
+
+/// Compare the bytes of every block with its checksum. Returns the numbers of those that have changed since somebody
+/// wrote them. A block without a checksum counts as right.
+pub fn check(open: &Open) -> Result<Vec<usize>> {
+    let blocks: Vec<_> = open.layout.blocks.iter().enumerate().collect();
+    let wrong = pool::map_each(blocks, pool::available(), |(number, block)| {
+        if block.checksum == [0; 16] {
+            return Ok(None);
+        }
+        let mut sum = Md5::new();
+        let mut at = block.at;
+        while at < block.at + block.used {
+            let end = (at + PART as u64).min(block.at + block.used);
+            sum.update(&open.origin.read_range(at..end)?);
+            at = end;
+        }
+        Ok::<_, Error>((sum.finalize()[..] != block.checksum).then_some(number))
+    })?;
+    Ok(wrong.into_iter().flatten().collect())
+}

@@ -1,0 +1,366 @@
+//! Where the tree and the blocks of a file are.
+
+use std::sync::Arc;
+
+use bolide_base::lock::Lock;
+use bolide_base::{Error, Result, Source};
+
+use crate::tree::Tree;
+
+const MAGIC: &[u8] = b"\xd3BLK";
+const INDEX: &[u8] = b"#ASDF BLOCK INDEX";
+/// The parts of the head of a block that every version has: magic, its length, flags, codec, three sizes, a checksum.
+const HEAD: usize = 4 + 2 + 48;
+/// So much of a file is read first. The trees of Roman images have 70 KB.
+pub const FIRST: u64 = 128 << 10;
+/// No tree is longer. A damaged file could have none, and gigabytes behind that.
+const LONGEST: u64 = 256 << 20;
+/// The library asdf reads no more blocks either.
+const MOST: usize = 1 << 16;
+
+/// How the bytes of a block are packed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Codec {
+    Plain,
+    Zlib,
+    Bzip2,
+    Lz4,
+}
+
+impl Codec {
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            Codec::Plain => None,
+            Codec::Zlib => Some("zlib"),
+            Codec::Bzip2 => Some("bzp2"),
+            Codec::Lz4 => Some("lz4"),
+        }
+    }
+}
+
+/// A block of a file.
+#[derive(Clone, Debug, Hash)]
+pub struct Block {
+    /// The first byte behind its head.
+    pub at: u64,
+    /// The bytes that it takes in the file.
+    pub used: u64,
+    /// The bytes that are in it once it is unpacked.
+    pub size: u64,
+    /// The four letters in the file.
+    pub label: [u8; 4],
+    /// The MD5 of the bytes in the file, or zeros.
+    pub checksum: [u8; 16],
+    /// The first byte of the next block, if there is one.
+    end: u64,
+    /// It goes on up to the end of the file, and is the last one.
+    is_open: bool,
+}
+
+impl Block {
+    pub fn codec(&self) -> Result<Codec> {
+        Ok(match &self.label {
+            b"\0\0\0\0" => Codec::Plain,
+            b"zlib" => Codec::Zlib,
+            b"bzp2" => Codec::Bzip2,
+            b"lz4\0" => Codec::Lz4,
+            other => {
+                let name = String::from_utf8_lossy(other);
+                let name = name.trim_end_matches('\0');
+                return Err(Error::Unsupported(format!("a block of this file is packed with {name:?}")));
+            }
+        })
+    }
+}
+
+/// A piece of a block that is unpacked on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    /// Its packed bytes in the file.
+    pub at: u64,
+    pub used: u64,
+    /// Its first byte in the block, and how many there are.
+    pub first: u64,
+    pub size: u64,
+}
+
+/// What the beginning of a file and the heads of its blocks say.
+pub struct Layout {
+    pub tree: Tree,
+    pub blocks: Vec<Block>,
+    pieces: Vec<Lock<Option<Arc<Vec<Piece>>>>>,
+}
+
+fn damaged<T>(what: impl std::fmt::Display) -> Result<T> {
+    Err(Error::File(format!("the file is damaged: {what}")))
+}
+
+/// Where the tree is in these bytes, and where the search for the first block begins. None if it goes on behind them.
+fn tree_in(bytes: &[u8], is_all: bool) -> Result<Option<(usize, usize)>> {
+    if !bytes.starts_with(b"#ASDF ") {
+        if bytes.starts_with(b"SIMPLE") {
+            return Err(Error::Unsupported(
+                "this is a FITS file. torchasdf reads only files that are ASDF as a whole".into(),
+            ));
+        }
+        return Err(Error::File("this is no ASDF file".into()));
+    }
+    let mut at = 0;
+    // The comments, of which the first two name the versions.
+    while bytes[at..].starts_with(b"#") {
+        match bytes[at..].iter().position(|&byte| byte == b'\n') {
+            Some(line) => at += line + 1,
+            None if is_all => at = bytes.len(),
+            None => return Ok(None),
+        }
+    }
+    let rest = &bytes[at..];
+    if rest.len() < 4 && !is_all {
+        return Ok(None);
+    }
+    if !(rest.starts_with(b"%") || rest.starts_with(b"---")) {
+        return Ok(Some((at, at)));
+    }
+    let mut from = 0;
+    while let Some(found) = rest[from..].windows(4).position(|four| four == b"\n...") {
+        let end = from + found + 4;
+        match &rest[end..] {
+            [] | [b'\r'] if !is_all => return Ok(None),
+            [] | [b'\n', ..] | [b'\r', b'\n', ..] => return Ok(Some((at + end, at + end))),
+            _ => from = end,
+        }
+    }
+    if is_all { damaged("its tree has no end") } else { Ok(None) }
+}
+
+impl Layout {
+    pub fn of(file: &dyn Source) -> Result<Layout> {
+        // The index is at the end, and will be needed as well.
+        file.prepare(file.size().saturating_sub(FIRST / 2)..file.size());
+        let mut len = FIRST;
+        let (bytes, tree, end) = loop {
+            len = len.min(file.size());
+            let bytes = file.read_range(0..len)?;
+            if let Some((tree, end)) = tree_in(&bytes, len == file.size())? {
+                break (bytes, tree, end);
+            }
+            if len >= LONGEST {
+                return Err(Error::Unsupported("the tree of this file is longer than 256 MB".into()));
+            }
+            len = (4 * len).min(LONGEST);
+        };
+        let text = std::str::from_utf8(&bytes[..tree]);
+        let text = text.or_else(|_| damaged("its tree is not in UTF-8"))?;
+        // The lines before `%YAML` are comments.
+        let tree = Tree::parse(text)?;
+        let blocks = match first_block(file, &bytes, end)? {
+            Some(first) => match by_index(file, first)? {
+                Some(blocks) => blocks,
+                None => one_by_one(file, first)?,
+            },
+            None => vec![],
+        };
+        let pieces = blocks.iter().map(|_| Lock::default()).collect();
+        Ok(Layout { tree, blocks, pieces })
+    }
+
+    /// About how many bytes this takes in memory.
+    pub fn memory(&self) -> usize {
+        100 * self.tree.len() + 150 * self.blocks.len()
+    }
+
+    /// The pieces of a block, in order. Together they have all of its bytes, and none lies outside of the file.
+    pub fn pieces(&self, file: &dyn Source, number: usize) -> Result<Arc<Vec<Piece>>> {
+        if let Some(pieces) = &*self.pieces[number].lock() {
+            return Ok(pieces.clone());
+        }
+        // Without the lock, because this can wait for a server. If two do the same, both are right.
+        let pieces = Arc::new(pieces_of(file, &self.blocks[number])?);
+        *self.pieces[number].lock() = Some(pieces.clone());
+        Ok(pieces)
+    }
+}
+
+/// The first block is behind the tree, maybe with bytes between them that mean nothing.
+fn first_block(file: &dyn Source, bytes: &[u8], end: usize) -> Result<Option<u64>> {
+    let find = |bytes: &[u8]| bytes.windows(MAGIC.len()).position(|four| four == MAGIC);
+    if let Some(found) = find(&bytes[end..]) {
+        return Ok(Some((end + found) as u64));
+    }
+    // The magic can begin in the last three bytes.
+    let mut at = (bytes.len().saturating_sub(3)).max(end) as u64;
+    let last = file.size().min(at + LONGEST);
+    while at + (MAGIC.len() as u64) <= last {
+        let part = file.read_range(at..last.min(at + (1 << 20)))?;
+        if let Some(found) = find(&part) {
+            return Ok(Some(at + found as u64));
+        }
+        at += part.len() as u64 - 3;
+    }
+    Ok(None)
+}
+
+/// The block whose magic is at this place, or None if there is none.
+fn block_at(file: &dyn Source, at: u64) -> Result<Option<Block>> {
+    if at.checked_add(MAGIC.len() as u64).is_none_or(|end| end > file.size()) {
+        return Ok(None);
+    }
+    let mut head = [0; HEAD];
+    if at + HEAD as u64 > file.size() {
+        let part = file.read_range(at..file.size())?;
+        return if part.starts_with(MAGIC) { damaged("it ends within the head of a block") } else { Ok(None) };
+    }
+    file.read_at(&mut head, at)?;
+    if !head.starts_with(MAGIC) {
+        return Ok(None);
+    }
+    let long = |from: usize| u64::from_be_bytes(head[from..from + 8].try_into().unwrap());
+    let len = u16::from_be_bytes([head[4], head[5]]);
+    if len < 48 {
+        return damaged("the head of a block is too short");
+    }
+    let start = at + 6 + u64::from(len);
+    let is_open = head[9] & 1 != 0;
+    let label = head[10..14].try_into().unwrap();
+    let checksum = head[38..54].try_into().unwrap();
+    let Some(left) = file.size().checked_sub(start) else { return damaged("it ends within the head of a block") };
+    let block = if is_open {
+        Block { at: start, used: left, size: left, label, checksum: [0; 16], end: file.size(), is_open }
+    } else {
+        let (allocated, used, size) = (long(14), long(22), long(30));
+        if used > allocated || used > left {
+            return damaged("it ends within a block");
+        }
+        // The room behind the bytes of the last block can be missing.
+        Block { at: start, used, size, label, checksum, end: start.saturating_add(allocated), is_open }
+    };
+    let is_plain = block.label == [0; 4];
+    if is_open && !is_plain || is_plain && block.used != block.size {
+        return damaged("the head of a block contradicts itself");
+    }
+    Ok(Some(block))
+}
+
+fn one_by_one(file: &dyn Source, first: u64) -> Result<Vec<Block>> {
+    let mut blocks: Vec<Block> = vec![];
+    let mut at = first;
+    while let Some(block) = block_at(file, at)? {
+        at = block.end;
+        let is_last = block.is_open;
+        blocks.push(block);
+        if is_last {
+            break;
+        }
+        if blocks.len() > MOST {
+            return Err(Error::Unsupported("this file has more than 65,536 blocks".into()));
+        }
+    }
+    Ok(blocks)
+}
+
+/// The blocks from the list at the end of a file, or None if it has none, or one that is not right. A program that has
+/// changed the file can have left an old one behind, so each block has to begin where the one before it ends.
+fn by_index(file: &dyn Source, first: u64) -> Result<Option<Vec<Block>>> {
+    let mut len = FIRST / 2;
+    let (bytes, start) = loop {
+        let start = file.size().saturating_sub(len).max(first);
+        let bytes = file.read_range(start..file.size())?;
+        if let Some(found) = bytes.windows(INDEX.len()).rposition(|part| part == INDEX) {
+            let at = start + found as u64;
+            break (bytes[found + INDEX.len()..].to_vec(), at);
+        }
+        // Each entry takes at least four bytes. A list that is longer than this ends with one of them.
+        let is_list = bytes.trim_ascii_end().ends_with(b"...");
+        if start == first || !is_list || len > 32 * MOST as u64 {
+            return Ok(None);
+        }
+        len *= 8;
+    };
+    let Ok(text) = String::from_utf8(bytes) else { return Ok(None) };
+    let Ok(list) = Tree::parse(&text) else { return Ok(None) };
+    let Some(items) = list.list(list.root()) else { return Ok(None) };
+    let places: Option<Vec<u64>> = items.iter().map(|id| list.int(*id).and_then(|at| at.try_into().ok())).collect();
+    let Some(places) = places else { return Ok(None) };
+    if places.first() != Some(&first) || !places.is_sorted() || places.len() > MOST {
+        return Ok(None);
+    }
+    let ranges: Vec<_> = places.iter().map(|&at| at..(at + HEAD as u64).min(file.size())).collect();
+    if places.last().is_some_and(|last| *last >= start) {
+        return Ok(None);
+    }
+    file.begin(&ranges);
+    let mut blocks: Vec<Block> = Vec::with_capacity(places.len());
+    for at in places {
+        if blocks.last().is_some_and(|before| before.end != at) {
+            return Ok(None);
+        }
+        match block_at(file, at) {
+            Ok(Some(block)) => blocks.push(block),
+            Ok(None) | Err(Error::File(_)) => return Ok(None),
+            Err(other) => return Err(other),
+        }
+    }
+    Ok(blocks.last().is_some_and(|last| last.end == start).then_some(blocks))
+}
+
+/// DEFLATE makes no more of a byte than this.
+const MOST_OF_DEFLATE: u64 = 1032;
+/// Nor BZIP2: a block of its 900,000 numbers can take 40 bytes, and 5 of the numbers can stand for 259 bytes.
+const MOST_OF_BZIP2: u64 = 1_200_000;
+
+fn pieces_of(file: &dyn Source, block: &Block) -> Result<Vec<Piece>> {
+    let Block { at, used, size, .. } = *block;
+    let most = match block.codec()? {
+        Codec::Plain => 1,
+        Codec::Zlib => MOST_OF_DEFLATE,
+        Codec::Bzip2 => MOST_OF_BZIP2,
+        Codec::Lz4 => return lz4_pieces(file, block),
+    };
+    if size > used.saturating_mul(most) {
+        return damaged("a block claims to be larger than it can be");
+    }
+    Ok(if size == 0 { vec![] } else { vec![Piece { at, used, first: 0, size }] })
+}
+
+/// The library asdf cuts a block into pieces of 4 MB. In front of each are the length of its packed bytes, with the
+/// highest byte first, and then, as a part of them, the length of the others, with the lowest one first.
+fn lz4_pieces(file: &dyn Source, block: &Block) -> Result<Vec<Piece>> {
+    const HEAD: u64 = 8;
+    const SHORT: u64 = 8 << 20;
+    let end = block.at + block.used;
+    let mut pieces: Vec<Piece> = vec![];
+    let (mut at, mut first) = (block.at, 0);
+    // Each head only says where the next one is, and a server takes a round trip for each question. So ask for all of a
+    // block that is short, and otherwise for the places where the heads are if no piece gets smaller.
+    let mut can_guess = file.is_far() && block.used > SHORT;
+    if file.is_far() && !can_guess {
+        file.prepare(block.at..end);
+    }
+    while at < end {
+        if end - at < HEAD {
+            return damaged("a block ends within the head of a piece");
+        }
+        let mut head = [0; HEAD as usize];
+        file.read_at(&mut head, at)?;
+        let used = u64::from(u32::from_be_bytes(head[..4].try_into().unwrap()));
+        let size = u64::from(u32::from_le_bytes(head[4..].try_into().unwrap()));
+        if used < 4 || used > end - at - 4 || size > 255 * used {
+            return damaged("the head of a piece of a block is wrong");
+        }
+        pieces.push(Piece { at: at + HEAD, used: used - 4, first, size });
+        first += size;
+        at += 4 + used;
+        if can_guess && used - 4 >= size {
+            let places = (0..1024).map(|i| at + i * (4 + used)).take_while(|at| at + HEAD <= end);
+            file.begin(&places.map(|at| at..at + HEAD).collect::<Vec<_>>());
+            can_guess = false;
+        }
+        if pieces.len() > (1 << 24) {
+            return damaged("a block has too many pieces");
+        }
+    }
+    if first != block.size {
+        return damaged("the pieces of a block have another length than it says");
+    }
+    Ok(pieces)
+}

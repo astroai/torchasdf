@@ -1,0 +1,36 @@
+[build-system]
+requires = ["maturin>=1.10,<2"]
+build-backend = "maturin"
+
+[project]
+name = "torchasdf"
+version = "0.1.0"
+description = "Reads arrays of ASDF files, and parts of them, straight into tensors of PyTorch and JAX"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+remote = ["fsspec[http]"]
+test = ["asdf>=4", "fsspec", "lz4", "numpy", "pytest", "torch"]
+
+[tool.maturin]
+manifest-path = "module/Cargo.toml"
+module-name = "torchasdf._native"
+python-source = "python"
+strip = true
+
+[tool.ruff]
+line-length = 120
+src = ["python", "tests"]
+
+[tool.ruff.lint]
+select = ["B", "E4", "E7", "E9", "F", "I", "RUF100", "UP"]
+ignore = ["B905"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# The files of tests that pass are gigabytes.
+tmp_path_retention_policy = "failed"
