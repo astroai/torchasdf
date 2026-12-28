@@ -17,7 +17,7 @@ PACKINGS = [None, "zlib", "bzp2", "lz4"]
 def numbers(shape, dtype, seed=0):
     generator = np.random.default_rng(seed)
     dtype = np.dtype(dtype)
-    if dtype == bool:
+    if dtype.kind == "b":
         return generator.integers(0, 2, shape).astype(bool)
     if dtype.kind in "iu":
         limits = np.iinfo(dtype)
@@ -27,8 +27,6 @@ def numbers(shape, dtype, seed=0):
 
 
 def write(path, tree, packing=None, **how):
-    # The two lines that a program writes in one go are short, and it compresses pieces of 4 MB. Smaller ones here find
-    # numbers that are in two pieces.
     asdf.AsdfFile(tree).write_to(path, all_array_compression=packing, **how)
     return path
 
@@ -70,7 +68,6 @@ def random_index(generator, shape):
 
 def pieces_of(monkeypatch, size):
     """Let the library asdf cut LZ4 into pieces of this size."""
-    from asdf._block import io  # noqa: F401
     from asdf import _compression
 
     real = _compression.compress

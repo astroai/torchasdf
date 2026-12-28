@@ -1,0 +1,27 @@
+[package]
+name = "torchasdf-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+# The same commit as in ../Cargo.toml.
+bolide-base = { git = "https://github.com/astroai/bolide", rev = "7f42d2cce960ea067093e94e273162cb994f61a3" }
+libfuzzer-sys = "0.4"
+torchasdf = { path = ".." }
+
+[[bin]]
+name = "file"
+path = "fuzz_targets/file.rs"
+test = false
+doc = false
+bench = false
+
+# Not a member of the workspace above.
+[workspace]
+
+[profile.release]
+debug = "line-tables-only"

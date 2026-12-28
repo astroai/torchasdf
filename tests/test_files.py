@@ -10,9 +10,9 @@ import time
 import asdf
 import numpy as np
 import pytest
-from test_arrays import PACKINGS, numbers, pieces_of, same, write
 
 import torchasdf
+from test_arrays import PACKINGS, numbers, pieces_of, same, write
 
 HEAD = b"#ASDF 1.0.0\n#ASDF_STANDARD 1.5.0\n%YAML 1.1\n%TAG ! tag:stsci.edu:asdf/\n--- !core/asdf-1.1.0\n"
 
@@ -166,19 +166,19 @@ def test_a_file_that_is_written_again_and_again(tmp_path, packing):
             else:
                 (tmp_path / "new").write_bytes(parts[i])
                 os.replace(tmp_path / "new", path)
-            time.sleep(0.02)
+            time.sleep(0.05)
 
     thread = threading.Thread(target=change)
     thread.start()
     try:
         dataset = torchasdf.open(path)["a"]
         seen = set()
-        end = time.monotonic() + 3
-        while time.monotonic() < end:
+        end = time.monotonic() + 60
+        while len(seen) < 4:
+            assert time.monotonic() < end
             values = dataset[50:300].unique()
             assert len(values) == 1
             seen.add(int(values[0]))
-        assert len(seen) > 2
     finally:
         done.set()
         thread.join()
