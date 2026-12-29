@@ -122,6 +122,7 @@ def test_checksums(tmp_path):
     data = bytearray(path.read_bytes())
     data[-3000] ^= 1
     assert torchasdf.open(bytes(data)).check() == [1]
+    assert repr(torchasdf.open(bytes(data))) == f"<torchasdf.File {len(data)} bytes>"
 
 
 def test_an_index_that_is_wrong_is_not_used(tmp_path):

@@ -11,7 +11,7 @@ use bolide_base::{Array, Error, recent};
 use bolide_far::python::{Given, away};
 use pyo3::exceptions::{PyKeyError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
 use crate::array::{Description, Kind, Place, Type};
 use crate::blocks::Layout;
@@ -410,7 +410,12 @@ impl File {
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(format!("<torchasdf.File {}>", self.0.source.bind(py).repr()?))
+        let source = self.0.source.bind(py);
+        // The bytes of a whole file are no name.
+        match source.cast::<PyBytes>() {
+            Ok(bytes) => Ok(format!("<torchasdf.File {} bytes>", bytes.as_bytes().len())),
+            Err(_) => Ok(format!("<torchasdf.File {}>", source.repr()?)),
+        }
     }
 
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
@@ -421,9 +426,9 @@ impl File {
     }
 }
 
-/// Open a path, an address such as "https://…" or "s3://…", a file that is open in Python, or bytes. `library` says what
-/// tensors are made: "torch", "jax", "numpy", or None for arrays that any library can take. PyTorch can have them on
-/// another `device`.
+/// Open a path, an address such as "https://…" or "s3://…", a file that is open in Python, or bytes. `library` says
+/// what tensors are made: "torch", "jax", "numpy", or None for arrays that any library can take. PyTorch can have
+/// them on another `device`.
 #[pyfunction]
 #[pyo3(signature = (source, library=Library::PyTorch, device=None))]
 fn open(source: &Bound<'_, PyAny>, library: Library, device: Option<Bound<'_, PyAny>>) -> PyResult<File> {
