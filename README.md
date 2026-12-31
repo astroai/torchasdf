@@ -56,7 +56,9 @@ Writing an image of that size with its errors and flags, 159 MB of made-up numbe
 From a server, the first cutout of the file of Roman, which has 207 MB, brings 9 MB, and the header 0.2 MB.
 
 A piece of LZ4 stays in memory once it was needed twice, and a block of zlib or bzip2, which has only one piece, at
-once. `torchasdf.keep_unpacked(bytes)` sets how much memory they can take, which is 256 MB otherwise.
+once. `torchasdf.keep_unpacked(bytes)` sets how much memory they can take, which is 256 MB otherwise. Nothing stays from
+a file that somebody has written less than three seconds ago, because its times do not tell yet whether it changes again.
+So the first reads of a new file are slower.
 
 ## What it reads
 
