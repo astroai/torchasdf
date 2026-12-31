@@ -659,6 +659,11 @@ fn read_turned(open: &Open, number: usize, array: &Description, runs: &[Runs], o
         let mut sorted = match part.in_order() {
             Some(sorted) => sorted,
             None if is_plain => return read_plain(open, number, array, runs.to_vec(), out),
+            // All between can be much more than what is wanted, so there is only one of them at a time.
+            None if runs.len() > 1 => {
+                let mut boxes = runs.chunks(1).zip(out.chunks_mut(runs[0].len()));
+                return boxes.try_for_each(|(one, out)| read_turned(open, number, array, one, out));
+            }
             None => part.with_all_between(),
         };
         // This is a part of the box, but it goes to where the whole one is.
