@@ -1,19 +1,28 @@
 # Handoff: torchasdf
 
-State on 29 December 2026. For whoever goes on with it, a person or an agent. The [README](README.md) says what it reads,
-what it promises, and how to build and test it.
+State on 31 December 2026. For whoever goes on with it, a person or an agent. The [README](README.md) says what it reads
+and writes, what it promises, and how to build and test it.
 
-- **What it is.** Arrays of ASDF files, such as the images of the Roman Space Telescope, into tensors, in Rust, without the
-  library asdf and NumPy. It does not write. It stands on [bolide](https://github.com/astroai/bolide) at `8983c4bd`.
-- **State.** Its tests pass on Linux. All 181 arrays of an image, a mosaic and a segmentation of Roman equal those of asdf,
-  bit by bit. It is private, and not on PyPI.
+- **What it is.** Arrays of ASDF files, such as the images of the Roman Space Telescope, into tensors and back, in Rust,
+  without the library asdf and NumPy. It stands on [bolide](https://github.com/astroai/bolide) at `0f38c1bb`.
+- **State.** Its tests pass on Linux with x86-64 and ARM, on macOS and on Windows. All 181 arrays of an image, a
+  mosaic and a segmentation of Roman equal those of asdf, bit by bit. Random files are the same whether asdf or torchasdf
+  has written them, and whichever reads them. It is not on PyPI.
 
-`export CARGO_NET_GIT_FETCH_WITH_CLI=true` lets cargo fetch bolide, which is private, with the login of git.
+## Decisions
+
+- Version 1.6.0 of the standard, unless something in the tree has a tag that the library asdf knows only in 1.5.0.
+- No schemas. The library asdf has them, and `file.object` and roman_datamodels go through it.
+- Objects of Astropy also go through the library asdf, both ways, so their tags and versions are never ours to follow.
+- A copy keeps blocks packed, with their checksums. Only another `compression` unpacks them.
 
 ## Open
 
-1. It does not read blocks in other files, ASDF within FITS (as from Webb), or arrays that repeat the same bytes. It says
-   so in an error.
-2. io-harness has no questions about it, and the wheels for the Mac, ARM and Windows have not run anywhere.
-3. A new commit of bolide has to be taken by all libraries that stand on it at the same time. bolide's own `HANDOFF.md`
+1. ASDF within FITS, as from Webb, needs torchfits 2.0. Arrays that repeat the same bytes (strides of 0) are an error,
+   as the schema of the standard has it.
+2. Tensors on a GPU come through the memory of the machine, and no machine with a GPU has run this. For JAX, two devices
+   of the CPU stand for others in the tests.
+3. io-harness asks it about public files, damaged ones and servers. One question stays refused: a server that sends the
+   whole file when it is asked for a part.
+4. A new commit of bolide has to be taken by all libraries that stand on it at the same time. bolide's own `HANDOFF.md`
    has the list.

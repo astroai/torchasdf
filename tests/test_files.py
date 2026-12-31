@@ -81,7 +81,7 @@ def test_arrays_that_the_file_describes_in_a_wrong_way(tmp_path):
         *("shape: [2], source: other.asdf", "shape: [2], datatype: [ascii, 9999999999999]"),
     ):
         with pytest.raises((ValueError, OSError, NotImplementedError)):
-            array(about)
+            array(about)[...]
 
 
 @pytest.mark.parametrize("packing", PACKINGS)
@@ -114,6 +114,16 @@ def test_damaged_files_raise_errors(tmp_path, monkeypatch, packing):
         except (ValueError, OSError, NotImplementedError):
             failed += 1
     assert fine and failed
+
+
+def test_an_array_with_several_names(tmp_path):
+    array = np.arange(5)
+    file = torchasdf.open(write(tmp_path / "a.asdf", {"a": array, "b": {"c": [array, 1]}, "d": array}))
+    assert sorted(file.arrays()) == ["a", "b/c/0", "d"]
+    # Each of these lists has the one before it ten times.
+    lists = "".join(f"l{i}: &l{i} [{', '.join([f'*l{i - 1}'] * 10)}]\n" for i in range(1, 30))
+    text = f"l0: &l0 [!core/ndarray-1.1.0 [1, 2]]\n{lists}"
+    assert list(tree_of(text).arrays()) == ["l0/0"]
 
 
 def test_checksums(tmp_path):
@@ -190,7 +200,7 @@ def child(dataset, answers):
     answers.put(float(dataset.read(library="numpy").sum()))
 
 
-@pytest.mark.parametrize("method", ["fork", "spawn"])
+@pytest.mark.parametrize("method", multiprocessing.get_all_start_methods())
 def test_other_processes(tmp_path, method):
     path = write(tmp_path / "a.asdf", {"a": np.ones((2000, 3000)), "r": np.zeros(3, [("x", "f4")])}, "lz4")
     dataset = torchasdf.open(path)["a"]

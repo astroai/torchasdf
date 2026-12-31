@@ -10,6 +10,22 @@ use saphyr_parser::{Event, Parser, ScalarStyle, Tag};
 /// Lists in lists are not deeper than this. Whoever goes through a tree can call themselves for each level.
 const DEEPEST: usize = 200;
 
+/// The tags of complex numbers and of constants, without their versions.
+pub const COMPLEX: &str = "tag:stsci.edu:asdf/core/complex-";
+const CONSTANT: &str = "tag:stsci.edu:asdf/core/constant-";
+/// What the tags of YAML itself begin with.
+const YAML: &str = "tag:yaml.org,2002:";
+
+/// Tags that the library asdf knows in files of version 1.5.0 of the standard and before, and in no newer one.
+const OLD: [&str; 6] = [
+    "core/column-1.0.0",
+    "core/subclass_metadata-1.0.0",
+    "core/table-1.0.0",
+    "fits/fits-1.0.0",
+    "time/time-1.1.0",
+    "unit/quantity-1.1.0",
+];
+
 /// The number of a [`Node`] in its [`Tree`].
 pub type Id = usize;
 
@@ -73,6 +89,12 @@ struct Open {
     depth: usize,
 }
 
+impl Node {
+    pub fn new(value: Value) -> Node {
+        Node { tag: None, value }
+    }
+}
+
 impl Tree {
     /// Read the text between the first line of a file and its blocks.
     pub fn parse(text: &str) -> Result<Tree> {
@@ -89,6 +111,10 @@ impl Tree {
             };
             let done = match event {
                 Event::Scalar(text, style, anchor, tag) => {
+                    let is_key = open.last().is_some_and(|one| one.is_map && one.items.len().is_multiple_of(2));
+                    if is_key && text == "<<" && style == ScalarStyle::Plain {
+                        return Err(Error::Unsupported("the tree of this file merges maps with <<".into()));
+                    }
                     let value = scalar(&text, style == ScalarStyle::Plain, tag.as_deref());
                     nodes.push(Node { tag: name_of(tag.as_deref(), &mut tags), value });
                     depths.push(0);
@@ -151,6 +177,69 @@ impl Tree {
         &self.nodes[id]
     }
 
+    /// Put something into the tree, which is nowhere in it until a list or a map has its number. What a list or a map
+    /// has is there before it, so nothing can be in itself.
+    ///
+    /// # Panics
+    /// If a list or a map has something that is not there.
+    pub fn add(&mut self, node: Node) -> Id {
+        let count = self.nodes.len();
+        let is_there = match &node.value {
+            Value::List(items) => items.iter().all(|id| *id < count),
+            Value::Map(pairs) => pairs.iter().all(|(key, value)| (*key).max(*value) < count),
+            _ => true,
+        };
+        assert!(is_there, "what is in a list or a map comes first");
+        self.nodes.push(node);
+        count
+    }
+
+    /// Put something in the place of a node. Whoever does this makes sure that nothing is in itself then.
+    pub fn set(&mut self, id: Id, node: Node) {
+        self.nodes[id] = node;
+    }
+
+    /// Whether something in it needs version 1.5.0 of the standard, and not 1.6.0.
+    pub fn is_old(&self) -> bool {
+        let tags = self.nodes.iter().filter_map(|node| node.tag.as_deref()?.strip_prefix(crate::yaml::STANDARD));
+        tags.into_iter().any(|tag| OLD.contains(&tag))
+    }
+
+    /// Give another tag to everything with this one.
+    pub fn rename(&mut self, tag: &str, new: &str) {
+        let new: Arc<str> = new.into();
+        for node in self.nodes.iter_mut().filter(|node| node.tag.as_deref() == Some(tag)) {
+            node.tag = Some(new.clone());
+        }
+    }
+
+    /// Add a text.
+    pub fn add_text(&mut self, text: &str) -> Id {
+        self.add(Node::new(Value::Text(text.into())))
+    }
+
+    /// Add a map with texts as keys.
+    pub fn add_map(&mut self, tag: Option<&str>, pairs: Vec<(&str, Id)>) -> Id {
+        let pairs = pairs.into_iter().map(|(name, value)| (self.add_text(name), value)).collect();
+        self.add(Node { tag: tag.map(Arc::from), value: Value::Map(pairs) })
+    }
+
+    /// Add a list of whole numbers.
+    pub fn add_ints(&mut self, numbers: impl IntoIterator<Item = i64>) -> Id {
+        let items = numbers.into_iter().map(|number| self.add(Node::new(Value::Int(number)))).collect();
+        self.add(Node::new(Value::List(items)))
+    }
+
+    pub fn set_root(&mut self, id: Id) {
+        self.root = id;
+    }
+
+    /// Whether this is a text that stands for a complex number.
+    pub fn is_complex(&self, id: Id) -> bool {
+        let Node { tag, value } = self.node(id);
+        matches!(value, Value::Text(_)) && tag.as_deref().is_some_and(|tag| tag.starts_with(COMPLEX))
+    }
+
     /// How many nodes there are.
     pub fn len(&self) -> usize {
         self.nodes.len()
@@ -168,19 +257,35 @@ impl Tree {
         pairs.iter().find(|(key, _)| has_name(*key)).map(|(_, value)| *value)
     }
 
-    /// The node at a path such as `roman/data`. An item of a list has its number as a name. A name can have slashes in
-    /// itself, and then the shortest one counts.
+    /// The node at a path such as `roman/data`, see [`Tree::names`].
     pub fn find(&self, path: &str) -> Option<Id> {
-        let mut at = self.root;
-        let mut rest = path;
-        while !rest.is_empty() {
-            let ends = rest.match_indices('/').map(|(i, _)| i).chain([rest.len()]);
-            let mut found = ends.filter_map(|end| Some((end, self.child(at, &rest[..end])?)));
-            let (end, id) = found.next()?;
+        self.follow(&self.names(path)?)
+    }
+
+    /// The names on the way from the root to something at a path such as `roman/data`. An item of a list has its number
+    /// as a name. A name can have slashes in itself, and then the shortest one counts.
+    pub fn names(&self, path: &str) -> Option<Vec<String>> {
+        let mut names = vec![];
+        let (mut at, mut rest) = (self.root, Some(path).filter(|path| !path.is_empty()));
+        while let Some(path) = rest {
+            let ends = path.match_indices('/').map(|(i, _)| i).chain([path.len()]);
+            let found = ends.filter_map(|end| Some((end, self.child(at, &path[..end])?))).next();
+            let (end, id) = match found {
+                Some(found) => found,
+                // A slash at the end.
+                None if path.is_empty() => break,
+                None => return None,
+            };
+            names.push(path[..end].to_owned());
             at = id;
-            rest = rest.get(end + 1..).unwrap_or_default();
+            rest = path.get(end + 1..);
         }
-        Some(at)
+        Some(names)
+    }
+
+    /// What is there if one goes on from the root to each of these names.
+    pub fn follow(&self, names: &[String]) -> Option<Id> {
+        names.iter().try_fold(self.root, |at, name| self.child(at, name))
     }
 
     /// The item with this name, or with this number in a list.
@@ -241,9 +346,6 @@ fn pairs(nodes: &[Node], items: &[Id]) -> Result<Vec<(Id, Id)>> {
     for pair in items.as_chunks::<2>().0 {
         let [key, value] = *pair;
         match &nodes[key].value {
-            Value::Text(name) if name == "<<" => {
-                return Err(Error::Unsupported("the tree of this file merges maps with <<".into()));
-            }
             Value::Text(name) => {
                 if let Some(&place) = places.get(name.as_str()) {
                     pairs[place].1 = value;
@@ -262,8 +364,9 @@ fn pairs(nodes: &[Node], items: &[Id]) -> Result<Vec<(Id, Id)>> {
 fn name_of(tag: Option<&Tag>, known: &mut HashMap<String, Arc<str>>) -> Option<Arc<str>> {
     let tag = tag?;
     let name = format!("{}{}", tag.handle, tag.suffix);
-    // A lone `!` says only that this is no plain word.
-    if name == "!" {
+    // A lone `!` says only that this is no plain word, and the value has the usual types already.
+    let usual = ["str", "int", "float", "bool", "null", "timestamp", "seq", "map"];
+    if name == "!" || name.strip_prefix(YAML).is_some_and(|name| usual.contains(&name)) {
         return None;
     }
     Some(known.entry(name).or_insert_with_key(|name| name.as_str().into()).clone())
@@ -272,7 +375,11 @@ fn name_of(tag: Option<&Tag>, known: &mut HashMap<String, Arc<str>>) -> Option<A
 /// A value from its text. Only words without quotes can be anything but a text.
 fn scalar(text: &str, is_plain: bool, tag: Option<&Tag>) -> Value {
     let kind = tag.map(|tag| format!("{}{}", tag.handle, tag.suffix));
-    match kind.as_deref().map(|kind| kind.strip_prefix("tag:yaml.org,2002:")) {
+    // PyYAML writes days in brackets as `! '2026-01-01'`, and reads that as the word without quotes.
+    if kind.as_deref() == Some("!") {
+        return plain(text);
+    }
+    match kind.as_deref().map(|kind| kind.strip_prefix(YAML)) {
         // `!!float 1`
         Some(Some("float")) => match plain(text) {
             Value::Int(number) => Value::Float(Float(number as f64)),
@@ -280,13 +387,41 @@ fn scalar(text: &str, is_plain: bool, tag: Option<&Tag>) -> Value {
         },
         Some(Some("int" | "bool" | "null" | "timestamp")) => plain(text),
         None if is_plain => plain(text),
+        // A constant is whatever it would be without its tag.
+        Some(None) if is_plain && kind.as_deref().is_some_and(|kind| kind.starts_with(CONSTANT)) => plain(text),
         // Something with a tag of its own is whatever its reader makes of the text.
         _ => Value::Text(text.into()),
     }
 }
 
+/// The two parts of a complex number, such as `(1.5-2j)`. The imaginary unit can also be an `i`.
+pub fn complex(text: &str) -> Option<[f64; 2]> {
+    let text = text.trim();
+    let text = text.strip_prefix('(').map_or(Some(text), |text| text.strip_suffix(')'))?.trim();
+    let number = |text: &str| text.parse::<f64>().ok();
+    let Some(front) = text.strip_suffix(['i', 'j', 'I', 'J']) else { return Some([number(text)?, 0.0]) };
+    // The last sign that belongs to no power is where the imaginary part begins.
+    let signs = front.char_indices().filter(|(_, c)| matches!(c, '+' | '-'));
+    let split = signs.filter(|(i, _)| !front[..*i].ends_with(['e', 'E'])).map(|(i, _)| i).next_back().unwrap_or(0);
+    let (real, imaginary) = front.split_at(split);
+    let real = if real.is_empty() { 0.0 } else { number(real)? };
+    let imaginary = match imaginary {
+        "" | "+" => 1.0,
+        "-" => -1.0,
+        _ => number(imaginary)?,
+    };
+    Some([real, imaginary])
+}
+
+/// The text for a complex number, as the schema of the standard has it.
+pub fn complex_text([real, imaginary]: [f64; 2]) -> String {
+    // Some NaNs have a minus, which Rust does not write.
+    let sign = if imaginary.is_sign_negative() && !imaginary.is_nan() { "" } else { "+" };
+    format!("{real:?}{sign}{imaginary:?}j").replace("NaN", "nan")
+}
+
 /// What a word without quotes is in YAML 1.1, as PyYAML understands it.
-fn plain(text: &str) -> Value {
+pub(crate) fn plain(text: &str) -> Value {
     match text {
         "" | "~" | "null" | "Null" | "NULL" => return Value::Null,
         "yes" | "Yes" | "YES" | "true" | "True" | "TRUE" | "on" | "On" | "ON" => return Value::Bool(true),
@@ -404,7 +539,7 @@ fn real(sign: f64, digits: &str, has_sign: bool) -> Option<Value> {
 }
 
 /// `2026-12-05`, or with a time behind it.
-fn is_time(text: &str) -> bool {
+pub fn is_time(text: &str) -> bool {
     let digits = |text: &mut &str, least: usize, most: usize| {
         let count = text.bytes().take(most).take_while(u8::is_ascii_digit).count();
         *text = &text[count..];
@@ -472,6 +607,32 @@ mod tests {
             text += &format!("a{i}: &a{i} [*a{}]\n", i - 1);
         }
         assert!(Tree::parse(&text).is_err());
+    }
+
+    #[test]
+    fn complex_numbers() {
+        let same = |text: &str, real: f64, imaginary: f64| {
+            let found = complex(text).unwrap_or_else(|| panic!("{text} is a number"));
+            assert_eq!(found.map(f64::to_bits), [real, imaginary].map(f64::to_bits), "{text}");
+        };
+        same("1.5-2j", 1.5, -2.0);
+        same("(1e+3+2E-1j)", 1e3, 0.2);
+        same(" 3 ", 3.0, 0.0);
+        same("-j", 0.0, -1.0);
+        same("-2.5i", 0.0, -2.5);
+        same("(-0-0j)", -0.0, -0.0);
+        same("inf-infj", f64::INFINITY, f64::NEG_INFINITY);
+        same("(nan+1J)", f64::NAN, 1.0);
+        for number in [0.0, -0.0, 1.5, -1e300, 5e-324, f64::INFINITY] {
+            same(&complex_text([number, -number]), number, -number);
+        }
+        assert_eq!(complex_text([1.0, -0.5]), "1.0-0.5j");
+        assert!(
+            complex(&complex_text([f64::NAN, -f64::NAN])).is_some_and(|parts| parts.iter().all(|part| part.is_nan()))
+        );
+        for wrong in ["", "j2", "1+", "(1", "1+2", "1+2k", "1 + 2j"] {
+            assert_eq!(complex(wrong), None, "{wrong}");
+        }
     }
 
     #[test]

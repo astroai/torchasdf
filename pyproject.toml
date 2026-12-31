@@ -4,8 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "torchasdf"
-version = "0.1.0"
-description = "Reads arrays of ASDF files, and parts of them, straight into tensors of PyTorch and JAX"
+version = "0.2.0"
+description = "Reads arrays of ASDF files, and parts of them, straight into tensors of PyTorch and JAX, and writes them"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "LICENSE-CRATES"]
@@ -13,8 +13,20 @@ requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
+objects = ["asdf>=4", "asdf-astropy"]
 remote = ["fsspec[http]"]
-test = ["asdf>=4", "fsspec", "lz4", "numpy", "pytest", "torch"]
+test = [
+    "asdf>=4",
+    "asdf-astropy",
+    "asdf-compression[all]",
+    "fsspec[http]",
+    "gwcs",
+    "lz4",
+    "numpy",
+    "pytest",
+    "roman-datamodels",
+    "torch",
+]
 
 [tool.maturin]
 manifest-path = "module/Cargo.toml"

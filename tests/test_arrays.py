@@ -1,5 +1,10 @@
 """Everything that the library asdf can write is the same here."""
 
+import importlib.util
+import os
+import subprocess
+import sys
+
 import asdf
 import numpy as np
 import pytest
@@ -12,6 +17,8 @@ TYPES = [
     *("<f2", ">f2", "<f4", ">f4", "<f8", ">f8", "<c8", ">c8", "<c16", ">c16"),
 ]
 PACKINGS = [None, "zlib", "bzp2", "lz4"]
+if importlib.util.find_spec("asdf_compression"):
+    PACKINGS += ["lz4f", "zstd", "blsc"]
 
 
 def numbers(shape, dtype, seed=0):
@@ -239,3 +246,40 @@ def test_jax(tmp_path):
     made = torchasdf.open(write(tmp_path / "a.asdf", {"a": array}), "jax")["a"][1:3]
     assert isinstance(made, jax.Array)
     same(np.asarray(made), array[1:3])
+
+
+TWO_DEVICES = """
+import pickle, sys
+import jax, numpy as np, torchasdf
+
+one, other = jax.devices()
+file = torchasdf.open(sys.argv[1], "jax", "cpu:1")
+made = file.read(["a", "b"], np.s_[1:], masked=True)
+assert made["a"].values.devices() == made["b"].values.devices() == made["b"].mask.devices() == {other}
+assert file["a"].read(device=one).devices() == {one}
+assert pickle.loads(pickle.dumps(file["a"]))[...].devices() == {other}
+half = jax.sharding.NamedSharding(jax.make_mesh((2,), ("rows",)), jax.sharding.PartitionSpec("rows"))
+both = file["a"].read(device=half)
+assert both.devices() == {one, other}
+torchasdf.write(sys.argv[2], {"a": both, "b": made["b"].values})
+"""
+
+
+def test_devices_of_jax(tmp_path):
+    pytest.importorskip("jax")
+    array = numbers((4, 5), "f4")
+    source, copy = (
+        write(tmp_path / "a.asdf", {"a": array, "b": np.ma.array(array, mask=array > 5)}),
+        tmp_path / "b.asdf",
+    )
+    flags = {**os.environ, "XLA_FLAGS": "--xla_force_host_platform_device_count=2", "JAX_PLATFORMS": "cpu"}
+    subprocess.run([sys.executable, "-c", TWO_DEVICES, source, copy], env=flags, check=True)
+    same(torchasdf.open(copy)["a"][...], array)
+    same(torchasdf.open(copy)["b"][...], array[1:])
+
+
+def test_numbers_that_a_library_does_not_have(tmp_path):
+    pytest.importorskip("jax")
+    file = torchasdf.open(write(tmp_path / "a.asdf", {"a": numbers((3,), "f8")}))
+    with pytest.raises(TypeError, match="float32 of float64"):
+        file["a"].read(library="jax")

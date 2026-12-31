@@ -1,8 +1,8 @@
 # torchasdf
 
 Arrays of [ASDF](https://asdf-standard.readthedocs.io) files straight into tensors of PyTorch and JAX. The images of the
-Roman Space Telescope are such files. A cutout unpacks only the pieces of the image that it touches. torchasdf is
-written in Rust, and needs neither the library asdf nor NumPy. It does not write files.
+Roman Space Telescope are such files. A cutout unpacks only the pieces of the image that it touches. It also writes such
+files. torchasdf is written in Rust, and needs neither the library asdf nor NumPy.
 
 ```python
 import torchasdf
@@ -18,6 +18,14 @@ data.crops([[0, 0], [700, 90]], (256, 256))  # (2, 256, 256), for any number of 
 
 # An image with its errors and flags, in one go
 file.crops(["roman/data", "roman/err", "roman/dq"], starts, (256, 256))
+
+# On a GPU, with a number in the place of whatever has no value
+data.read((slice(0, 256), slice(0, 256)), device="cuda", fill=0)
+
+# A copy of the file with other numbers
+tree = file.tree
+tree["roman"]["data"] = model(data[...])
+torchasdf.write("new.asdf", tree, compression="lz4")
 ```
 
 ## Speed
@@ -34,31 +42,83 @@ The times are milliseconds, and those of asdf 6.0 include that it opens the file
 | 256 random cutouts of 128 × 128 | | 4.6 |
 | the same cutout again | | 0.01 |
 
-From a server, the first cutout of that file of 207 MB brings 9 MB, and the header 0.2 MB.
+Writing an image of that size with its errors and flags, 159 MB of made-up numbers, on 4 threads of a 2.1 GHz Xeon:
+
+| | asdf | torchasdf |
+| --- | ---: | ---: |
+| without compression | 315 | 145 |
+| in LZ4 | 364 | 210 |
+| in LZ4, without checksums | | 67 |
+| in zlib | 6890 | 1680 |
+| a copy of a file in LZ4 with one other word in its tree | 491 | 44 |
+| reading its image with 0 where the flags say so | 126 | 15 |
+
+From a server, the first cutout of the file of Roman, which has 207 MB, brings 9 MB, and the header 0.2 MB.
 
 A piece of LZ4 stays in memory once it was needed twice, and a block of zlib or bzip2, which has only one piece, at
-once. `torchasdf.keep_unpacked(bytes)` sets how much memory they can take, which is 256 MB otherwise.
+once. `torchasdf.keep_unpacked(bytes)` sets how much memory they can take, which is 256 MB otherwise. Nothing stays from
+a file that somebody has written less than three seconds ago, because its times do not tell yet whether it changes again.
+So the first reads of a new file are slower.
 
 ## What it reads
 
-- Blocks without compression, and with `lz4`, `zlib` and `bzp2`, also streamed ones, and arrays in the tree itself
+- Blocks without compression, and with `lz4`, `zlib`, `bzp2`, `lz4f`, `zstd` and `blsc`, also streamed ones, those in
+  other files, and arrays in the tree itself
 - Whole numbers, floats with 16, 32 and 64 bits, complex numbers, texts and records, in both orders of bytes, and with
   any strides. `file["table"]["column"]` is one field of records, and `file["table"][:10]` a dict with all of them.
 - The tree, with the same types of numbers, days and texts as in the library asdf: `file.tree`, or a part by its path.
-  Objects with a tag of their own, such as `!time/time-1.4.0`, stay as the dicts, lists and texts that are in the file.
-  `file.tag(path)` has the tag.
-- `dataset.mask` is the mask of an array. The numbers are as they are in the file.
+  Something with a tag of its own, such as `!time/time-1.4.0`, is a `TaggedDict`, `TaggedList` or `TaggedStr`: what is in
+  the file, with its `tag`. `file.follow(path)` has what a reference to another file stands for.
+- `file.object(path)` is the object of Astropy, gwcs or roman_datamodels that belongs to a tag: a `Time`, a `Quantity`,
+  a `WCS`, a whole image of Roman. The library asdf makes it, and needs the extension for it, such as asdf-astropy.
 
-It does not read blocks in other files, ASDF within FITS, the other compressions that plugins of asdf add, and arrays
-that repeat the same bytes (strides of 0). It says so in an error.
+`torchasdf.open(path, "jax", device="cuda:1")` gives arrays of JAX on that device. "torch" is what it does without a
+name, and there are "numpy", and None for arrays that any library can take. For JAX a device can also be one of
+`jax.devices()` or a sharding, which spreads an array over several of them. All tensors are memory of their own, so one
+can change them and ask for gradients, and a `Masked` goes through `jax.jit`.
+
+Numbers come as they are in the file. `read(..., masked=True)` also has the mask of the array, as a tensor that is true
+where there is no value, and `read(..., fill=0)` puts a number there. `dataset.mask` is what the file says about it.
+
+A file on a server can name others on the same server, or at `https://`, and never one on your machine.
+
+## What it writes
+
+`torchasdf.write(target, tree)` takes a path, an address such as `s3://…`, or an open file. The tree is a dict with
+whatever ASDF has, and
+
+- tensors and arrays of PyTorch, JAX and NumPy, on any device, also masked ones and records
+- the arrays of other files. Their blocks are copied as they are, without unpacking them, and arrays that share a block
+  still do.
+- all objects that the library asdf knows, if it is installed
+
+| | |
+| --- | --- |
+| `compression="lz4"` | one of the names above, None, or a dict of them by paths: `{"": "lz4", "roman/dq": "zlib"}` |
+| `level=9` | for `zlib`, `bzp2` and `zstd` |
+| `inline=["meta/matrix"]` | arrays in the tree itself, or True for all |
+| `external=["cube"]` | arrays in files of their own beside this one, or True for all |
+| `stream="rows"` | an array that can grow: `torchasdf.append("a.asdf", more)` adds rows to it later |
+| `overwrite=True` | replace a file, which can be the one that the arrays come from |
+| `checksums=False` | leave out the MD5 of the blocks, which takes most of the time |
+
+A new file has its name only when it is complete, so nobody ever reads half of one. torchasdf does not compare the tree
+with schemas, as the library asdf does. A file of roman_datamodels can do that with `validate()`.
+
+## What it does not do
+
+It says so in an error if a file is ASDF within FITS, as from Webb, or has arrays that repeat the same bytes (strides of
+0). There is no change of a file in its place, apart from rows for a stream.
 
 ## What you can rely on
 
 - Numbers never change silently. All 181 arrays of an image, a mosaic and a segmentation of Roman were compared bit by
-  bit with those of asdf, and the tests do so with files of all types.
+  bit with those of asdf, and the tests do so with files of all types, and with random ones that either has written.
 - A damaged file gives an error, or the numbers that are in it. `file.check()` compares the blocks with their checksums.
 - One call reads one version of the file, also while another program writes to it. If the array has another shape or
-  type since the file was opened, that is an error.
+  type since the file was opened, that is an error, and so is a copy from a file that has changed. Only Linux tells
+  that a write over the bytes of a file is under way, so on macOS and Windows a read can have some of the old ones and
+  some of the new ones then. A new file in the place of the old one, as `write` makes it, is safe everywhere.
 - Files and datasets can go to other processes, so that they work in a `DataLoader` with workers.
 
 ## Install
