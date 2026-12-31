@@ -82,6 +82,12 @@ impl Runs {
         self.axes.iter().fold(self.run, |all, axis| all * axis.0)
     }
 
+    /// How long it takes to copy them, as so many bytes that follow each other.
+    fn cost(&self) -> usize {
+        let len = self.len();
+        len / self.run * RUN + len
+    }
+
     /// The first byte, and the one behind the last.
     fn extent(&self) -> Range<i64> {
         let (mut low, mut high) = (self.first, self.first + self.run as i64);
@@ -121,8 +127,7 @@ impl Runs {
 
     /// Smaller ones in the same order, for the threads.
     fn split(self, parts: &mut Vec<Runs>) {
-        let len = self.len();
-        if len / self.run * RUN + len <= PART {
+        if self.cost() <= PART {
             return parts.push(self);
         }
         let (mut first, mut second) = (self.clone(), self);
@@ -336,12 +341,22 @@ fn read_plain(open: &Open, number: usize, array: &Description, runs: Vec<Runs>, 
     };
     // Whether the numbers should go past the caches of the processor, which are too small for a long array.
     let is_past = form.is_none() && stores::pays(out);
-    let lens = parts.iter().map(Runs::len);
-    let jobs = parts.iter().zip(cut(out, lens)).collect();
-    let ask = |i: usize| _ = gather(&open.origin, at, &parts[i], word, Goal::Ask);
-    each_part(jobs, PART, pool::available(), ask, |(part, out)| {
+    // Many small ones are read together, because each question whether the system has something in memory takes time.
+    let mut cost = 0;
+    let groups: Vec<&[Runs]> = parts
+        .chunk_by(|part, next| {
+            cost += part.cost();
+            let fits = cost + next.cost() <= PART;
+            cost = if fits { cost } else { 0 };
+            fits
+        })
+        .collect();
+    let lens = groups.iter().map(|group| group.iter().map(Runs::len).sum());
+    let jobs = groups.iter().zip(cut(out, lens)).collect();
+    let ask = |i: usize| _ = gather(&open.origin, at, groups[i], word, Goal::Ask);
+    each_part(jobs, PART, pool::available(), ask, |(group, out)| {
         let goal = if is_past { Goal::Past(out) } else { Goal::Read(out) };
-        gather(&open.origin, at, part, word, goal)?;
+        gather(&open.origin, at, group, word, goal)?;
         if let Some((kind, form)) = form {
             make_usual(out, kind, form, cfg!(target_endian = "big"));
         }
@@ -376,31 +391,35 @@ fn make_usual(bytes: &mut [u8], kind: Kind, form: Form, is_big: bool) {
     }
 }
 
-/// Read runs, or ask for them.
-fn gather(origin: &Arc<dyn Origin>, at: u64, runs: &Runs, swapped: Option<usize>, goal: Goal) -> Result<()> {
+/// Read the runs of one array, or ask for them.
+fn gather(origin: &Arc<dyn Origin>, at: u64, group: &[Runs], swapped: Option<usize>, goal: Goal) -> Result<()> {
+    let Some(size) = group.first().map(|runs| runs.size as i64) else { return Ok(()) };
     // Places are counted in numbers if they can be, because that is quicker than in bytes.
-    let size = runs.size as i64;
-    let is_even = size <= 16 && runs.axes.iter().all(|axis| axis.1 % size == 0);
+    let is_even = size <= 16 && group.iter().flat_map(|runs| &runs.axes).all(|axis| axis.1 % size == 0);
     let unit = if is_even { size } else { 1 };
     let mut gather = Gather::new(origin, Encoding::Plain { size: unit as usize, swapped }, goal);
-    let run = runs.run / unit as usize;
-    // The blocks of a gather go forward. What goes backward becomes a block for each step.
-    let mut blocks = vec![(runs.first, 0)];
-    let mut len = run;
-    let mut repeats = vec![];
-    for &(count, stride) in runs.axes.iter().rev() {
-        if stride > 0 {
-            repeats.push((count, (stride / unit) as u64, len));
-        } else {
-            let steps = |(first, to)| (0..count).map(move |i| (first + i as i64 * stride, to + i * len));
-            blocks = blocks.into_iter().flat_map(steps).collect();
+    let mut start = 0;
+    for runs in group {
+        let run = runs.run / unit as usize;
+        // The blocks of a gather go forward. What goes backward becomes a block for each step.
+        let mut blocks = vec![(runs.first, start)];
+        let mut len = run;
+        let mut repeats = vec![];
+        for &(count, stride) in runs.axes.iter().rev() {
+            if stride > 0 {
+                repeats.push((count, (stride / unit) as u64, len));
+            } else {
+                let steps = |(first, to)| (0..count).map(move |i| (first + i as i64 * stride, to + i * len));
+                blocks = blocks.into_iter().flat_map(steps).collect();
+            }
+            len *= count;
         }
-        len *= count;
-    }
-    for (first, to) in blocks {
-        let mut block = Block::run(at + first as u64, 0, to, run);
-        repeats.iter().for_each(|&(count, from, to)| block.repeat(count, from, to));
-        gather.add(block)?;
+        for (first, to) in blocks {
+            let mut block = Block::run(at + first as u64, 0, to, run);
+            repeats.iter().for_each(|&(count, from, to)| block.repeat(count, from, to));
+            gather.add(block)?;
+        }
+        start += len;
     }
     gather.finish()
 }

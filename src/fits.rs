@@ -22,6 +22,7 @@ const FIRST: u64 = 4 * BLOCK;
 /// While there is so little between two headers, somebody who reads from a server asks for the next ones ahead of time.
 const NEAR: u64 = 1 << 20;
 const AHEAD: u64 = 32;
+const MOST_AHEAD: u64 = 1 << 24;
 
 /// The header of one HDU, and where its data are.
 #[derive(Clone, Debug, Hash)]
@@ -64,12 +65,20 @@ impl Hdus {
     pub fn of(file: &dyn Source) -> Result<Hdus> {
         let mut list: Vec<Hdu> = vec![];
         let mut at = 0;
+        // Up to where the file is on its way.
+        let mut asked = 0;
         while at < file.size() {
             if file.is_far()
                 && let Some(step) = at.checked_div(list.len() as u64)
                 && step < NEAR
             {
-                file.prepare(at..file.size().min(at + AHEAD * step));
+                // More and more at once, because a server takes about as long for a few bytes as for a million.
+                let window = (AHEAD * step).max(at).min(MOST_AHEAD);
+                if at + window / 2 > asked {
+                    let end = file.size().min(at + window);
+                    file.prepare(asked.clamp(at, end)..end);
+                    asked = end;
+                }
             }
             let Some(header) = header_at(file, at, list.is_empty())? else { break };
             let cards = Cards::of(&header);

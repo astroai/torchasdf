@@ -210,6 +210,24 @@ def test_which_hdu_a_source_is(tmp_path):
     assert list(file.arrays()) == [f"a{i}" for i in range(5)]
 
 
+def test_many_hdus_on_a_server(tmp_path, monkeypatch):
+    memory = pytest.importorskip("fsspec").filesystem("memory")
+    hdus = [image("SLIT", numbers((100, 100), "f4", i), i) for i in range(1, 301)]
+    path = save(tmp_path / "a.fits", hdus, {"all": [hdu.data for hdu in hdus]})
+    memory.pipe("/many.fits", path.read_bytes())
+    asked = []
+    read = type(memory).cat_file
+
+    def cat_file(self, path, start=None, end=None, **how):
+        asked.append((start, end))
+        return read(self, path, start, end, **how)
+
+    monkeypatch.setattr(type(memory), "cat_file", cat_file)
+    file = torchasdf.open("memory://many.fits")
+    same(file["all/299"][...], hdus[-1].data)
+    assert 0 < len(asked) < 30, asked
+
+
 def test_what_only_torchfits_reads(tmp_path):
     data = numbers((30, 40), "i2")
     blank = image("BLANK", data)

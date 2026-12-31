@@ -2,7 +2,7 @@
 //! was in a file is the same in a copy.
 //!
 //!     python fuzz/seeds.py fuzz/corpus/file
-//!     cargo +nightly fuzz run file -- -max_len=20000 -rss_limit_mb=4000
+//!     cargo +nightly fuzz run file -- -max_len=24000 -rss_limit_mb=4000
 
 #![no_main]
 

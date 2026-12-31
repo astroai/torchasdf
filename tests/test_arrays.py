@@ -111,6 +111,19 @@ def test_random_parts_of_all_kinds_of_views(tmp_path, monkeypatch, packing, dtyp
             same(file[name][index], view[index])
 
 
+def test_many_small_crops(tmp_path):
+    """They are read together, also where an array goes backward."""
+    cube = numbers((60, 40, 700), ">f4")
+    file = torchasdf.open(write(tmp_path / "a.asdf", {"a": cube, "b": cube[::-1, :, ::-2]}))
+    generator = np.random.default_rng(0)
+    for name, array in {"a": cube, "b": cube[::-1, :, ::-2]}.items():
+        for shape in [(1, 1, 1), (4, 1, 9), (60, 1, 1), (3, 40, 100)]:
+            limits = [length - size + 1 for length, size in zip(array.shape, shape)]
+            starts = generator.integers(0, limits, (300, 3))
+            wanted = [array[a : a + shape[0], b : b + shape[1], c : c + shape[2]] for a, b, c in starts]
+            same(file[name].crops(starts, shape), np.stack(wanted))
+
+
 @pytest.mark.parametrize("packing", PACKINGS)
 def test_a_large_image_and_its_crops(tmp_path, packing):
     image = np.arange(3000 * 2100, dtype="<i4").reshape(3000, 2100)

@@ -176,6 +176,10 @@ impl Layout {
     pub fn of(file: &dyn Source) -> Result<Layout> {
         // The index is at the end, and will be needed as well.
         file.prepare(file.size().saturating_sub(FIRST / 2)..file.size());
+        if file.is_far() {
+            // With one question, although the first look is only at a few bytes.
+            file.prepare(0..FIRST.min(file.size()));
+        }
         let mut start = [0; 9];
         if file.size() > start.len() as u64 {
             file.read_at(&mut start, 0)?;
@@ -190,7 +194,7 @@ impl Layout {
         let mut layout = Layout::alone(&Part { file, range: range.clone() })?;
         for block in &mut layout.blocks {
             block.at += range.start;
-            block.end += range.start;
+            block.end = block.end.saturating_add(range.start);
         }
         for Hdu { data: Range { start, end }, .. } in &hdus.list {
             let (used, label, checksum) = (end - start, [0; 4], [0; 16]);
