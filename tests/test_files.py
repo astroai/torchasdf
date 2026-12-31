@@ -4,6 +4,7 @@ import datetime
 import multiprocessing
 import os
 import pickle
+import sys
 import threading
 import time
 
@@ -235,6 +236,42 @@ def test_a_file_that_is_written_again_and_again(tmp_path, packing):
             values = dataset[50:300].unique()
             assert len(values) == 1
             seen.add(int(values[0]))
+    finally:
+        done.set()
+        thread.join()
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="macOS does not tell of a write until it ends")
+def test_a_file_with_new_bytes_over_the_old_ones(tmp_path):
+    path = tmp_path / "a.asdf"
+    parts = [write(tmp_path / f"{i}.asdf", {"a": np.full((2000, 1000), i)}).read_bytes() for i in range(5)]
+    assert len({len(part) for part in parts}) == 1
+    path.write_bytes(parts[0])
+    done = threading.Event()
+
+    def change():
+        # The file stays open, and nothing but the bytes changes. Windows gives it no new time then.
+        with path.open("r+b", buffering=0) as file:
+            i = 0
+            while not done.is_set():
+                i = (i + 1) % 5
+                file.seek(0)
+                assert file.write(parts[i]) == len(parts[i])
+                time.sleep(0.05)
+
+    thread = threading.Thread(target=change)
+    thread.start()
+    try:
+        dataset = torchasdf.open(path)["a"]
+        seen = set()
+        end = time.monotonic() + 60
+        reads = 0
+        while len(seen) < 5 or reads < 50:
+            assert time.monotonic() < end
+            values = dataset[...].unique()
+            assert len(values) == 1
+            seen.add(int(values[0]))
+            reads += 1
     finally:
         done.set()
         thread.join()
