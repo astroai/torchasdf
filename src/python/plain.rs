@@ -7,11 +7,11 @@ use bolide_base::python::Library;
 use bolide_base::{Array, Error};
 use pyo3::PyTypeInfo;
 use pyo3::prelude::*;
-use pyo3::types::{PyComplex, PyDict, PyFloat, PyInt, PyList, PyModule, PyString};
+use pyo3::types::{PyBytes, PyComplex, PyDict, PyFloat, PyInt, PyList, PyModule, PySet, PyString};
 
 use super::{Dataset, Inner};
 use crate::array::{Kind, is_array};
-use crate::tree::{Id, Node, Tree, Value, complex};
+use crate::tree::{Id, Node, SET, Tree, Value, complex};
 
 /// The tag of whole numbers of any length, without its version.
 const INTEGER: &str = "tag:stsci.edu:asdf/core/integer-";
@@ -79,6 +79,7 @@ impl<'py> Maker<'_, 'py> {
                 Some([real, imaginary]) => PyComplex::from_doubles(py, real, imaginary).into_any(),
                 None => tagged(node, PyString::new(py, text).into_any(), "TaggedStr")?,
             },
+            Value::Bytes(bytes) => PyBytes::new(py, bytes).into_any(),
             Value::Time(text) => time(py, text)?.unwrap_or_else(|| PyString::new(py, text).into_any()),
             // These are there before what is in them, because that can lead back to them.
             Value::List(items) => {
@@ -89,6 +90,10 @@ impl<'py> Maker<'_, 'py> {
                     list.append(self.below(&i.to_string(), *item)?)?;
                 }
                 made
+            }
+            Value::Map(pairs) if node.tag.as_deref() == Some(SET) => {
+                let keys = pairs.iter().map(|(key, _)| self.make(*key)).collect::<PyResult<Vec<_>>>()?;
+                PySet::new(py, keys)?.into_any()
             }
             Value::Map(pairs) => {
                 let made = tagged(node, PyDict::new(py).into_any(), "TaggedDict")?;

@@ -14,11 +14,16 @@ use md5::{Digest, Md5};
 use crate::array::{Description, Field, Form, Kind, Place, Type, room};
 use crate::blocks::{Codec, Layout, Piece, Pieces};
 use crate::file::Outside;
+use crate::turn::{self, Axis, Turn};
 
 /// A thread reads about so many bytes at a time.
 const PART: usize = 1 << 20;
 /// To find a run of numbers takes about as long as to copy so many bytes.
 const RUN: usize = 256;
+/// A disk takes about as long for bytes that follow each other as for others, if there are at least so many of them.
+const LONG: usize = 1 << 16;
+/// So many bytes for each thread are on their way to another order at the same time.
+const TURNED: usize = 1 << 21;
 
 /// A file with what is known about it.
 pub struct Open {
@@ -55,6 +60,14 @@ struct Runs {
     size: usize,
 }
 
+/// Runs that bring the same bytes in the order of the block, and how they go from there to where they belong.
+struct Sorted {
+    runs: Runs,
+    /// The place of the byte that comes first in memory.
+    first: i64,
+    axes: Vec<Axis>,
+}
+
 impl Runs {
     /// None if there is nothing in the box. All its indices have to be within the array.
     fn of(array: &Description, wanted: &[Span]) -> Option<Runs> {
@@ -65,16 +78,20 @@ impl Runs {
         let mut runs = Runs { first: array.offset as i64, axes: vec![], run: size, size };
         for (axis, &stride) in wanted.iter().zip(&array.strides).rev() {
             runs.first += axis.start as i64 * stride;
-            let stride = axis.step as i64 * stride;
-            match runs.axes.last_mut() {
-                _ if axis.count == 1 => {}
-                None if stride == runs.run as i64 => runs.run *= axis.count,
-                Some((count, inner)) if *inner > 0 && stride == *count as i64 * *inner => *count *= axis.count,
-                _ => runs.axes.push((axis.count, stride)),
-            }
+            runs.add(axis.count, axis.step as i64 * stride);
         }
         runs.axes.reverse();
         Some(runs)
+    }
+
+    /// Repeat everything so far. The axes are in the wrong order until all are there.
+    fn add(&mut self, count: usize, stride: i64) {
+        match self.axes.last_mut() {
+            _ if count == 1 => {}
+            None if stride == self.run as i64 => self.run *= count,
+            Some((inner, step)) if *step > 0 && stride == *inner as i64 * *step => *inner *= count,
+            _ => self.axes.push((count, stride)),
+        }
     }
 
     /// All bytes in memory.
@@ -82,10 +99,18 @@ impl Runs {
         self.axes.iter().fold(self.run, |all, axis| all * axis.0)
     }
 
+    /// The axis along which numbers are closest to each other in the block, if they are so close that one after the
+    /// other takes no longer than bytes that follow each other.
+    fn near(&self) -> Option<usize> {
+        let distance = |&(_, (_, stride)): &(usize, &(usize, i64))| stride.unsigned_abs();
+        self.axes.iter().enumerate().min_by_key(distance).filter(|near| distance(near) <= RUN as u64).map(|near| near.0)
+    }
+
     /// How long it takes to copy them, as so many bytes that follow each other.
     fn cost(&self) -> usize {
-        let len = self.len();
-        len / self.run * RUN + len
+        let near = self.near().map_or((1, 0), |axis| self.axes[axis]);
+        let row = self.run + (near.0 - 1) * near.1.unsigned_abs() as usize;
+        self.len() / self.run / near.0 * (RUN + row)
     }
 
     /// The first byte, and the one behind the last.
@@ -106,6 +131,48 @@ impl Runs {
             inner += (count as i64 - 1) * stride;
             is_wider
         })
+    }
+
+    /// The axes, with the bytes from one to the next on both sides.
+    fn both_sides(&self) -> Vec<Axis> {
+        let mut axes = vec![];
+        let mut to = self.run;
+        for &(count, from) in self.axes.iter().rev() {
+            axes.push(Axis { count, from, to, skipped: 0 });
+            to *= count;
+        }
+        axes.reverse();
+        axes
+    }
+
+    /// The same bytes in the order of the block. None if they have no order, because those of one row are between those
+    /// of another one.
+    fn in_order(&self) -> Option<Sorted> {
+        let mut axes = self.both_sides();
+        let mut order: Vec<usize> = (0..axes.len()).collect();
+        order.sort_by_key(|&axis| self.axes[axis].1.unsigned_abs());
+        let mut runs = Runs { axes: vec![], ..self.clone() };
+        let (mut first, mut from) = (0, self.run as i64);
+        for axis in order {
+            let (count, stride) = self.axes[axis];
+            axes[axis].from = from * stride.signum();
+            // What goes backward begins at its end.
+            if stride < 0 {
+                first += (count as i64 - 1) * from;
+                runs.first += (count as i64 - 1) * stride;
+            }
+            from *= count as i64;
+            runs.add(count, stride.abs());
+        }
+        runs.axes.reverse();
+        runs.is_in_order().then_some(Sorted { runs, first, axes })
+    }
+
+    /// All bytes of the block from the first one to the last.
+    fn with_all_between(&self) -> Sorted {
+        let Range { start, end } = self.extent();
+        let runs = Runs { first: start, axes: vec![], run: (end - start) as usize, size: 1 };
+        Sorted { runs, first: self.first - start, axes: self.both_sides() }
     }
 
     /// How many bytes in memory are from before a place in the block, if they are in order.
@@ -289,18 +356,20 @@ pub fn read(open: &Open, wanted: &[Wanted]) -> Result<Vec<Array>> {
             }
             continue;
         };
-        if open.layout.blocks[number].codec()? == Codec::Plain {
+        let is_plain = open.layout.blocks[number].codec()? == Codec::Plain;
+        // Long runs can come in any order, if they do not have to be unpacked.
+        if !runs[0].is_in_order() && !(is_plain && runs[0].run >= LONG) {
+            read_turned(open, number, one.of, &runs, out)?;
+            continue;
+        }
+        if is_plain {
             read_plain(open, number, one.of, runs, out)?;
             continue;
         }
         let pieces = open.layout.pieces(&*open.origin, number)?;
         let lens = runs.iter().map(Runs::len);
         for (runs, out) in runs.iter().zip(cut(out, lens)) {
-            if runs.is_in_order() {
-                take(open, number, &pieces, runs, out, &mut takes);
-            } else {
-                read_mixed(open, number, &pieces, runs, out)?;
-            }
+            take(open, number, &pieces, runs, out, &mut takes);
         }
     }
     read_packed(takes)?;
@@ -568,23 +637,64 @@ fn unpack(decoder: &mut Decoder, codec: Codec, head: Option<&[u8; 16]>, packed: 
 }
 
 /// Runs whose bytes are in another order in the block, such as those of an array that has its columns one after the
-/// other. All of their pieces are unpacked first.
-fn read_mixed(open: &Open, number: usize, pieces: &Arc<Pieces>, runs: &Runs, out: &mut [u8]) -> Result<()> {
-    let extent = runs.extent();
-    let len = (extent.end - extent.start) as usize;
-    let mut bytes = Array::new(DType::UInt8, &[len])?;
-    let mut takes = vec![];
-    let all = Runs { first: extent.start, axes: vec![], run: len, size: 1 };
-    take(open, number, pieces, &all, bytes.bytes_mut(), &mut takes);
-    read_packed(takes)?;
-    let mut parts = vec![];
-    runs.clone().split(&mut parts);
-    let lens = parts.iter().map(Runs::len);
-    let jobs = parts.iter().zip(cut(out, lens)).collect();
-    pool::run_each(jobs, pool::available(), |(part, out)| {
-        part.copy(bytes.bytes(), extent.start as u64, out, 0);
-        Ok(())
-    })
+/// other. They are read in that order, and then go to their places. So each byte of the block is needed only once.
+fn read_turned(open: &Open, number: usize, array: &Description, runs: &[Runs], out: &mut [u8]) -> Result<()> {
+    let is_plain = open.layout.blocks[number].codec()? == Codec::Plain;
+    // The axis that takes the longest steps in the block. All boxes are alike.
+    let (widest, &(count, _)) = match runs[0].axes.iter().enumerate().max_by_key(|(_, axis)| axis.1.unsigned_abs()) {
+        Some(axis) => axis,
+        None => return Err(Error::Internal("a single run is in order".into())),
+    };
+    // A long array comes in several parts, so that they need little memory. It has to come at once if that would unpack
+    // some pieces twice, or if somebody far away has to be asked for each of them.
+    let each = runs[0].len() / count;
+    let is_long = is_plain && runs.len() == 1 && !open.origin.is_far();
+    let most = if is_long { (pool::available() * TURNED / each).max(1) } else { count };
+    let mut room: Option<Array> = None;
+    for start in (0..count).step_by(most) {
+        let mut part = runs[0].clone();
+        let axis = &mut part.axes[widest];
+        axis.0 = most.min(count - start);
+        part.first += start as i64 * axis.1;
+        let mut sorted = match part.in_order() {
+            Some(sorted) => sorted,
+            None if is_plain => return read_plain(open, number, array, runs.to_vec(), out),
+            // All between can be much more than what is wanted, so there is only one of them at a time.
+            None if runs.len() > 1 => {
+                let mut boxes = runs.chunks(1).zip(out.chunks_mut(runs[0].len()));
+                return boxes.try_for_each(|(one, out)| read_turned(open, number, array, one, out));
+            }
+            None => part.with_all_between(),
+        };
+        // This is a part of the box, but it goes to where the whole one is.
+        sorted.axes.iter_mut().zip(runs[0].both_sides()).for_each(|(axis, whole)| axis.to = whole.to);
+        sorted.axes[widest].skipped = start;
+        let place = |one: &Runs| sorted.runs.first + one.first - runs[0].first;
+        let parts: Vec<Runs> = runs.iter().map(|one| Runs { first: place(one), ..sorted.runs.clone() }).collect();
+        let each = sorted.runs.len();
+        // The first part is the longest one.
+        let bytes = match &mut room {
+            Some(room) => room,
+            None => room.insert(Array::new(DType::UInt8, &[each * runs.len()])?),
+        };
+        let bytes = &mut bytes.bytes_mut()[..each * runs.len()];
+        if is_plain {
+            read_plain(open, number, array, parts, bytes)?;
+        } else {
+            let pieces = open.layout.pieces(&*open.origin, number)?;
+            let mut takes = vec![];
+            for (part, bytes) in parts.iter().zip(bytes.chunks_mut(each)) {
+                take(open, number, &pieces, part, bytes, &mut takes);
+            }
+            read_packed(takes)?;
+        }
+        let mut turns = vec![];
+        for (bytes, out) in bytes.chunks(each).zip(out.chunks_mut(runs[0].len())) {
+            Turn { bytes, first: sorted.first, axes: sorted.axes.clone(), run: runs[0].run, out }.split(&mut turns);
+        }
+        turn::copy_all(turns);
+    }
+    Ok(())
 }
 
 /// The bytes of all elements of an array, which can be records, as they are in the file, but without gaps.

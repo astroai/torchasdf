@@ -142,6 +142,8 @@ def test_all_that_a_tree_can_have(tmp_path):
         "tuple": (1, "a"),
         "ordered": OrderedDict([("z", 1), ("a", 2)]),
         "long": ["a long text of several words"] * 20,
+        "bytes": [b"", b"a", b"ab", b"abc", bytes(range(256)) * 9, np.bytes_(b"abcd")],
+        "sets": [set(), {"b", "a", 3, True}],
     }
     torchasdf.write(tmp_path / "a.asdf", tree)
     found = read(tmp_path / "a.asdf")
@@ -162,6 +164,27 @@ def test_all_that_a_tree_can_have(tmp_path):
     torchasdf.write(tmp_path / "b.asdf", more)
     found = read(tmp_path / "b.asdf")
     assert found == {1: "a", "1": 3, "pair": [1, 2], "colour": 3, "numpy": [0.5, 3, True]}
+
+
+def test_keys_of_every_type(tmp_path):
+    """Version 1.6.0 of the standard has only texts, whole numbers and bools for them. Files of others have more."""
+    moment = datetime.datetime(2026, 1, 2, 3, 4, 5, 678)
+    keys = [14.0, 1.5, 1e16, 1e-5, float("inf"), None, b"ab", b"", datetime.date(2026, 1, 2), moment, np.float64(2.5)]
+    keys += [3, True, "14.5", "x" * 600]
+    tree = {"a": {key: {"b": [i, key]} for i, key in enumerate(keys)}, "array": np.arange(4), "long": 2**80}
+    torchasdf.write(tmp_path / "a.asdf", tree)
+    assert "#ASDF_STANDARD 1.5.0\n" in text_of(tmp_path / "a.asdf")
+    file = torchasdf.open(tmp_path / "a.asdf")
+    torchasdf.write(tmp_path / "b.asdf", file.tree)
+    for name in "ab":
+        found = read(tmp_path / f"{name}.asdf")
+        assert found["a"] == tree["a"] == file["a"]
+        assert [type(key) for key in found["a"]] == [type(key) for key in file["a"]]
+        assert found["array"].tolist() == [0, 1, 2, 3] and found["long"] == 2**80
+    # A set can have all of them in any version.
+    torchasdf.write(tmp_path / "c.asdf", {"a": set(keys)})
+    assert "#ASDF_STANDARD 1.6.0\n" in text_of(tmp_path / "c.asdf")
+    assert read(tmp_path / "c.asdf")["a"] == set(keys) == torchasdf.open(tmp_path / "c.asdf")["a"]
 
 
 def test_numbers_of_any_length(tmp_path):
@@ -479,15 +502,16 @@ def test_targets(tmp_path):
 @pytest.mark.parametrize(
     "value, error, what",
     [
-        (b"ab", TypeError, "frombuffer"),
-        ({1, 2}, TypeError, "sorted"),
+        (bytearray(b"ab"), TypeError, "frombuffer"),
+        ({(1, 2)}, TypeError, "key"),
+        ({2**70: 1}, TypeError, "key"),
         (torch.ones(2, dtype=torch.bfloat16), TypeError, "bfloat16"),
         (torch.eye(3).to_sparse(), TypeError, "to_dense"),
         (np.array(["2020-01-01"], "M8[D]"), TypeError, "astropy"),
         (np.array([object()]), TypeError, "object"),
         (object(), TypeError, "object"),
         ({(1, 2): 3}, TypeError, "key"),
-        ({1.5: 3}, TypeError, "key"),
+        ({1j: 3}, TypeError, "key"),
     ],
 )
 def test_what_has_no_place_in_a_file(tmp_path, value, error, what):

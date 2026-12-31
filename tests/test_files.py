@@ -1,5 +1,6 @@
 """Files that are damaged, that change, or that are elsewhere."""
 
+import base64
 import datetime
 import multiprocessing
 import os
@@ -53,6 +54,42 @@ list: [{b: text}]
     assert file.keys()[:2] == ["day", "moment"]
     with pytest.raises(KeyError):
         file["nothing"]
+
+
+def test_a_path_has_the_names_that_python_gives_to_keys():
+    array = "!core/ndarray-1.1.0 [1, 2]"
+    keys = "14.0 14.5 -2.0 1.0e+16 1.5e+300 1.0e-5 1.25e-7 0.0001 .inf -.inf .nan 3 true no ~ 2026-01-02".split()
+    keys += ["!!binary Q09O", "'false'", "'1.50'"]
+    file = tree_of("\n".join(f"{key}: {{a: [{array}]}}" for key in keys))
+    tree = file.tree
+    assert len(tree) == len(keys)
+    assert set(file.arrays()) == {f"{key}/a/0" for key in tree}
+    assert file.keys() == [str(key) for key in tree]
+    for key in tree:
+        assert file[f"{key}/a/0"][...].tolist() == [1, 2]
+        assert file.tag(f"{key}/a/0") == "tag:stsci.edu:asdf/core/ndarray-1.1.0"
+
+
+def test_bytes_and_sets_in_the_tree():
+    generator = np.random.default_rng(3)
+    for size in [*range(9), 100, 5000]:
+        wanted = generator.integers(0, 256, size, "u1").tobytes()
+        text = base64.b64encode(wanted).decode()
+        # What is no digit does not count, and neither does what follows the end.
+        loose = "".join(letter + str(generator.choice(["", " ", "-", "_"])) for letter in text)
+        for one in (f"'{text}'", "|\n  " + base64.encodebytes(wanted).decode().replace("\n", "\n  "), f"'{loose}'"):
+            found = tree_of(f"a: !!binary {one}")
+            assert found["a"] == wanted and type(found["a"]) is bytes
+            assert found.tag("a") is None
+    for damaged in ("Q", "Q0", "Q09", "Q=", "Q0=", "Q09ORQ=", "é", "Q09Oé"):
+        file = tree_of(f"a: !!binary {damaged}")
+        assert file["a"] == damaged
+        assert file.tag("a") == file["a"].tag == "tag:yaml.org,2002:binary"
+    assert tree_of("a: !!set {x, 3, 2.5, 2026-01-02}\nb: !!set\n  ? x\n  ? y\nc: !!set {}").tree == {
+        "a": {"x", 3, 2.5, datetime.date(2026, 1, 2)},
+        "b": {"x", "y"},
+        "c": set(),
+    }
 
 
 def test_a_file_without_a_tree_or_blocks():
@@ -302,13 +339,16 @@ def test_other_processes(tmp_path, method):
 def test_other_places(tmp_path, packing):
     fsspec = pytest.importorskip("fsspec")
     image = np.arange(3000 * 2000, dtype="<f4").reshape(3000, 2000)
-    path = write(tmp_path / "a.asdf", {"a": image}, packing)
+    turned = np.asfortranarray(image)
+    path = write(tmp_path / "a.asdf", {"a": image, "b": turned}, packing)
     system = fsspec.filesystem("memory")
     system.pipe("/a.asdf", path.read_bytes())
     for source in ("memory://a.asdf", path.open("rb"), path.read_bytes(), str(path), fsspec.open(str(path))):
         file = torchasdf.open(source)
         same(file["a"][500:600, 7:90], image[500:600, 7:90])
-    same(torchasdf.open("memory://a.asdf")["a"][...], image)
+        same(file["b"][500:600, 7:90:3], image[500:600, 7:90:3])
+    for name in "ab":
+        same(torchasdf.open("memory://a.asdf")[name][...], image)
 
 
 def test_blocks_with_more_room_and_bytes_before_them():

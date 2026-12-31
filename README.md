@@ -69,6 +69,9 @@ with 464 images.
 | 256 random cutouts of 16 × 16 × 16 | | 3.8 | 1.0 |
 | open a file with 464 images | 2400 | | 75 |
 
+Many reference files have the columns of an image one after the other, and not its rows. A whole image of that kind, with
+4096 × 4096 numbers of 4 bytes, takes 12 ms, and asdf 140.
+
 From a server, the first cutout of the file of Roman, which has 207 MB, brings 9 MB, and the header 0.2 MB. A file of
 Webb with 464 images opens with 17 requests, and one with a few large images takes about two for each of them.
 
@@ -87,7 +90,8 @@ network disks. On Windows, nothing stays at all.
 - ASDF within FITS, as Webb has it, with the images and tables of the FITS file that the tree names, such as
   `fits:SCI,1`. For everything else that FITS has, such as compressed images, scaled numbers and files without ASDF in
   them, there is [torchfits](https://github.com/astroai/torchfits), and the error says so.
-- The tree, with the same types of numbers, days and texts as in the library asdf: `file.tree`, or a part by its path.
+- The tree, with the same types of numbers, days, texts, bytes and sets as in the library asdf: `file.tree`, or a part by
+  its path, which has the keys as `str` gives them, such as `file["fits/14.0/matrix"]`.
   Something with a tag of its own, such as `!time/time-1.4.0`, is a `TaggedDict`, `TaggedList` or `TaggedStr`: what is in
   the file, with its `tag`. `file.follow(path)` has what a reference to another file stands for. A tree can lead back to
   itself, as those of Webb do where a transform is the inverse of its inverse.
@@ -109,7 +113,7 @@ A file on a server can name others on the same server, or at `https://`, and nev
 ## What it writes
 
 `torchasdf.write(target, tree)` takes a path, an address such as `s3://…`, or an open file. The tree is a dict with
-whatever ASDF has, and
+whatever ASDF has, also bytes and sets, and
 
 - tensors and arrays of PyTorch, JAX and NumPy, on any device, also masked ones and records
 - the arrays of other files. Their blocks are copied as they are, without unpacking them, and arrays that share a block
