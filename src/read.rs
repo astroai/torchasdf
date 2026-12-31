@@ -1,15 +1,14 @@
 //! Reads parts of arrays.
 
 use std::cell::RefCell;
-use std::io::Read;
 use std::ops::Range;
 use std::sync::Arc;
 
+pub use bolide_base::index::Span;
 use bolide_base::recent::Recent;
 use bolide_base::{Array, DType, Error, File, Result, pool, stores};
-use bolide_codecs::{Buffer, Decoder, lz4};
+use bolide_codecs::{Buffer, Decoder, lz4, lz4_frames};
 use bolide_gather::{Block, Encoding, Gather, Goal, Origin, each_part, swap};
-use lz4_flex::frame::FrameDecoder;
 use md5::{Digest, Md5};
 
 use crate::array::{Description, Kind, Place, Type, room};
@@ -35,19 +34,11 @@ pub struct Open {
 /// Pieces that were unpacked, by the numbers of their block and of the piece.
 pub type Unpacked = Recent<(u32, u32), Arc<Array>>;
 
-/// Some indices of an axis. `step` counts from the one to the next.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Axis {
-    pub start: u64,
-    pub count: usize,
-    pub step: u64,
-}
-
 /// What somebody wants of one array: boxes of the same shape, one behind the other in memory.
 #[derive(Clone)]
 pub struct Wanted<'a> {
     pub of: &'a Description,
-    pub boxes: Vec<Vec<Axis>>,
+    pub boxes: Vec<Vec<Span>>,
     /// The shape of all boxes together.
     pub shape: Vec<usize>,
 }
@@ -66,7 +57,7 @@ struct Runs {
 
 impl Runs {
     /// None if there is nothing in the box. All its indices have to be within the array.
-    fn of(array: &Description, wanted: &[Axis]) -> Option<Runs> {
+    fn of(array: &Description, wanted: &[Span]) -> Option<Runs> {
         let size = array.of.size();
         if size == 0 || wanted.iter().any(|axis| axis.count == 0) {
             return None;
@@ -509,7 +500,7 @@ fn unpack(decoder: &mut Decoder, codec: Codec, head: Option<&[u8; 16]>, packed: 
         Codec::Zlib => decoder.zlib(packed, out)?,
         Codec::Bzip2 => decoder.bzip2(packed, out)?,
         Codec::Lz4 => lz4(packed, out)?,
-        Codec::Lz4Frame => lz4_frame(packed, out)?,
+        Codec::Lz4Frame => lz4_frames(packed, out)?,
         Codec::Zstd => decoder.zstd(packed, out)?,
         Codec::Blosc => match head {
             Some(head) => decoder.blosc_block(head, packed, out).map(|()| out.len())?,
@@ -520,24 +511,6 @@ fn unpack(decoder: &mut Decoder, codec: Codec, head: Option<&[u8; 16]>, packed: 
         return Err(Error::File("the file is damaged: a block has fewer bytes than it says".into()));
     }
     Ok(())
-}
-
-/// A frame of LZ4, whose blocks can need the bytes of those before them.
-fn lz4_frame(packed: &[u8], out: &mut [u8]) -> Result<usize> {
-    let mut frame = FrameDecoder::new(packed);
-    let mut len = 0;
-    loop {
-        match frame.read(&mut out[len..]) {
-            Ok(0) => break,
-            Ok(count) => len += count,
-            Err(error) => return Err(Error::File(format!("the file is damaged: LZ4 says {error}"))),
-        }
-    }
-    // An end without the last bytes of the frame looks the same from here if there is no room left.
-    if len == out.len() && !matches!(frame.read(&mut [0]), Ok(0)) {
-        return Err(Error::File("the file is damaged: a block has more bytes than it says".into()));
-    }
-    Ok(len)
 }
 
 /// Runs whose bytes are in another order in the block, such as those of an array that has its columns one after the
@@ -565,8 +538,8 @@ pub fn read_bytes(open: &Open, of: &Description) -> Result<Array> {
     let mut bytes = Description { of: Type::One { kind: Kind::Number(DType::UInt8), is_big: false }, ..of.clone() };
     bytes.shape.push(of.of.size() as u64);
     bytes.strides.push(1);
-    let shape: Vec<usize> = bytes.shape.iter().map(|len| *len as usize).collect();
-    let all = shape.iter().map(|count| Axis { start: 0, count: *count, step: 1 }).collect();
+    let shape = bytes.shape.iter().map(|len| *len as usize).collect();
+    let all = bytes.shape.iter().map(|len| Span::all(*len)).collect();
     let mut arrays = read(open, &[Wanted { of: &bytes, boxes: vec![all], shape }])?;
     arrays.pop().ok_or_else(|| Error::Internal("nothing was read".into()))
 }

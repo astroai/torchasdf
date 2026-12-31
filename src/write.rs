@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -14,7 +14,6 @@ use bolide_base::lock::Lock;
 use bolide_base::system::FileExt;
 use bolide_base::{Array, Error, Result, changing, copying, direct, files, pool};
 use bolide_codecs::{Blosc, BloscCodec, Buffer, Encoder, Sort};
-use lz4_flex::frame::{BlockMode, BlockSize, FrameEncoder, FrameInfo};
 use md5::{Digest, Md5};
 
 use crate::array::{Description, Place, is_array};
@@ -447,14 +446,7 @@ fn pack_into(codec: Codec, level: Option<i32>, size: usize, bytes: &[u8], out: &
             }
             Codec::Lz4Frame => {
                 no_level(codec, level)?;
-                let about = FrameInfo::new()
-                    .block_size(BlockSize::Max4MB)
-                    .block_mode(BlockMode::Independent)
-                    .content_size(Some(bytes.len() as u64));
-                let mut frame = FrameEncoder::with_frame_info(about, out);
-                frame.write_all(bytes).map_err(failed)?;
-                frame.finish().map_err(failed)?;
-                return Ok(());
+                encoder.lz4_frame(bytes, buffer)?
             }
             Codec::Zlib => encoder.zlib(small(level.unwrap_or(6))?, bytes, buffer)?,
             Codec::Bzip2 => encoder.bzip2(small(level.unwrap_or(9))?.into(), bytes, buffer)?,

@@ -179,6 +179,7 @@ def test_whatever_has_numbers(tmp_path):
         "turned": torch.from_numpy(whole).T,
         "steps": torch.from_numpy(whole)[1::2, ::3],
         "learned": torch.nn.Parameter(torch.from_numpy(whole)),
+        "conjugate": torch.from_numpy(numbers((2, 3), "<c8")).conj(),
         "jax": jax.numpy.asarray(whole),
         "fortran": np.asfortranarray(whole),
         "backwards": whole[::-1, ::-2],
@@ -189,9 +190,8 @@ def test_whatever_has_numbers(tmp_path):
         "matrix": np.matrix([[1, 2]]),
         "ours": torchasdf.open(write(tmp_path / "b.asdf", {"a": whole}), library=None)["a"][1:3],
     }
-    wanted = {
-        key: np.asarray(value.detach() if key == "learned" else value) for key, value in tree.items() if key != "ours"
-    }
+    plain = {key: value.detach().resolve_conj() if torch.is_tensor(value) else value for key, value in tree.items()}
+    wanted = {key: np.asarray(value) for key, value in plain.items() if key != "ours"}
     torchasdf.write(tmp_path / "a.asdf", tree)
     found = read(tmp_path / "a.asdf")
     for name, made in wanted.items():

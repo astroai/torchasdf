@@ -42,7 +42,18 @@ The times are milliseconds, and those of asdf 6.0 include that it opens the file
 | 256 random cutouts of 128 × 128 | | 4.6 |
 | the same cutout again | | 0.01 |
 
-From a server, the first cutout of that file of 207 MB brings 9 MB, and the header 0.2 MB.
+Writing an image of that size with its errors and flags, 159 MB of made-up numbers, on 4 threads of a 2.1 GHz Xeon:
+
+| | asdf | torchasdf |
+| --- | ---: | ---: |
+| without compression | 315 | 145 |
+| in LZ4 | 364 | 210 |
+| in LZ4, without checksums | | 67 |
+| in zlib | 6890 | 1680 |
+| a copy of a file in LZ4 with one other word in its tree | 491 | 44 |
+| reading its image with 0 where the flags say so | 126 | 15 |
+
+From a server, the first cutout of the file of Roman, which has 207 MB, brings 9 MB, and the header 0.2 MB.
 
 A piece of LZ4 stays in memory once it was needed twice, and a block of zlib or bzip2, which has only one piece, at
 once. `torchasdf.keep_unpacked(bytes)` sets how much memory they can take, which is 256 MB otherwise.
@@ -58,6 +69,11 @@ once. `torchasdf.keep_unpacked(bytes)` sets how much memory they can take, which
   the file, with its `tag`. `file.follow(path)` has what a reference to another file stands for.
 - `file.object(path)` is the object of Astropy, gwcs or roman_datamodels that belongs to a tag: a `Time`, a `Quantity`,
   a `WCS`, a whole image of Roman. The library asdf makes it, and needs the extension for it, such as asdf-astropy.
+
+`torchasdf.open(path, "jax", device="cuda:1")` gives arrays of JAX on that device. "torch" is what it does without a
+name, and there are "numpy", and None for arrays that any library can take. For JAX a device can also be one of
+`jax.devices()` or a sharding, which spreads an array over several of them. All tensors are memory of their own, so one
+can change them and ask for gradients, and a `Masked` goes through `jax.jit`.
 
 Numbers come as they are in the file. `read(..., masked=True)` also has the mask of the array, as a tensor that is true
 where there is no value, and `read(..., fill=0)` puts a number there. `dataset.mask` is what the file says about it.

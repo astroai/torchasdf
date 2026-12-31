@@ -1,11 +1,12 @@
 //! Elements without a value: which ones they are, and what to have in their place.
 
+use bolide_base::index::repeated;
 use bolide_base::{Array, DType, Error, Result, pool};
 
 use crate::array::{Description, Kind, Place, Type, is_array};
 use crate::blocks::Layout;
 use crate::inline::{Inline, push};
-use crate::read::{Axis, Open, Wanted, read};
+use crate::read::{Open, Span, Wanted, read};
 use crate::tree::{Float, Node, Value};
 
 /// So many bytes are one piece of work for a thread.
@@ -59,10 +60,10 @@ fn missing<'a>(of: &Description, layout: &'a Layout) -> Result<Missing<'a>> {
 }
 
 /// The part of a mask that belongs to a box of its array.
-fn box_of(mask: &Description, first: usize, wanted: &[Axis]) -> Vec<Axis> {
-    let axes = mask.shape.iter().zip(&wanted[first..]);
-    axes.map(|(&len, &axis)| if len == 1 { Axis { start: 0, count: axis.count.min(1), step: 1 } } else { axis })
-        .collect()
+fn box_of(mask: &Description, first: usize, wanted: &[Span]) -> Result<Vec<Span>> {
+    let axes = first + mask.shape.len();
+    let part = wanted.get(..axes).and_then(|wanted| repeated(wanted, &mask.shape));
+    part.ok_or_else(|| Error::Argument("a box is not in the array".into()))
 }
 
 /// Read like [`read`], and find out which elements have no value: an array that is true there, or None if the file
@@ -72,7 +73,7 @@ pub fn read_masked(open: &Open, wanted: &[Wanted]) -> Result<Vec<(Array, Option<
     let mut all = wanted.to_vec();
     for (one, missing) in wanted.iter().zip(&missing) {
         if let Missing::Array(mask, first) = missing {
-            let boxes: Vec<_> = one.boxes.iter().map(|wanted| box_of(mask, *first, wanted)).collect();
+            let boxes: Vec<_> = one.boxes.iter().map(|wanted| box_of(mask, *first, wanted)).collect::<Result<_>>()?;
             let count = boxes.iter().map(|axes| axes.iter().map(|axis| axis.count).product::<usize>()).sum();
             all.push(Wanted { of: mask, boxes, shape: vec![count] });
         }
@@ -195,17 +196,14 @@ fn truth(mut mask: Array, of: &Type) -> Result<Array> {
 
 /// The part of a mask as somebody wants it: with an entry for each element, also along the axes that it does not have.
 fn spread(truth: Array, mask: &Description, first: usize, one: &Wanted) -> Result<Array> {
-    let is_same = |axes: &[Axis]| {
-        let counts = box_of(mask, first, axes).into_iter().map(|axis| axis.count).product::<usize>();
-        counts == axes.iter().map(|axis| axis.count).product::<usize>()
-    };
-    if one.boxes.iter().all(|axes| is_same(axes)) {
+    let parts: Vec<_> = one.boxes.iter().map(|axes| box_of(mask, first, axes)).collect::<Result<_>>()?;
+    let count = |axes: &[Span]| axes.iter().map(|axis| axis.count).product::<usize>();
+    if parts.iter().zip(&one.boxes).all(|(part, axes)| count(part) == count(axes)) {
         return truth.with_shape(&one.shape);
     }
     let mut made = Array::new(DType::Bool, &one.shape)?;
     let (mut from, mut out) = (truth.bytes(), made.bytes_mut());
-    for axes in &one.boxes {
-        let part = box_of(mask, first, axes);
+    for (part, axes) in parts.iter().zip(&one.boxes) {
         // The bytes from one index to the next of each axis of the array, which are none if the mask has it only once.
         let mut steps = vec![0; axes.len()];
         let mut len = 1;

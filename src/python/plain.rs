@@ -136,21 +136,22 @@ fn time<'py>(py: Python<'py>, text: &str) -> PyResult<Option<Bound<'py, PyAny>>>
     Ok(module.getattr("datetime")?.call1(arguments).ok())
 }
 
-/// All arrays that can be read, by their paths.
+/// All arrays that can be read, by their paths. One that the tree names in several places has all of these paths.
 pub fn arrays<'py>(py: Python<'py>, file: &Arc<Inner>) -> PyResult<Bound<'py, PyDict>> {
     let tree = &file.layout.tree;
     let dict = PyDict::new(py);
-    // What the file refers to from several places counts only once.
+    // Everything else that the file names in several places counts only once, because a small file can have such things
+    // within each other, and so many paths that nobody could list them.
     let mut seen = vec![false; tree.len()];
     let mut left = vec![(tree.root(), vec![])];
     while let Some((id, names)) = left.pop() {
-        if std::mem::replace(&mut seen[id], true) {
-            continue;
-        }
         if is_array(tree, id) {
             if let Ok(dataset) = Dataset::new(file, names, &[]) {
                 dict.set_item(dataset.path(), Bound::new(py, dataset)?)?;
             }
+            continue;
+        }
+        if std::mem::replace(&mut seen[id], true) {
             continue;
         }
         let below = |name: String| names.iter().cloned().chain([name]).collect::<Vec<_>>();

@@ -8,13 +8,13 @@ def take(value):
 
     `memory` is something that shares its numbers, and says itself what they are. If `about` is not None, the elements
     are no plain numbers, and it has their type, whether the highest byte comes first, and the shape. Then `memory` has
-    the bytes of all of them. The answer is None for something that is not known here, and `NotImplemented` for what
+    the bytes of all of them. The answer is None for a tensor on any device, and for something that is not known here, and `NotImplemented` for what
     only the library asdf could know.
     """
     if (torch := sys.modules.get("torch")) and isinstance(value, torch.Tensor):
         if value.layout != torch.strided:
             raise TypeError(f"a tensor with the layout {value.layout} has no place for all numbers. to_dense() has")
-        return value.detach().cpu(), None, None
+        return None
     if numpy := sys.modules.get("numpy"):
         if isinstance(value, numpy.generic):
             if isinstance(plain := value.item(), bool | int | float | complex | str):
@@ -22,9 +22,6 @@ def take(value):
             raise TypeError(f"ASDF has no type for {type(value).__name__}")
         if isinstance(value, numpy.ndarray):
             return of_numpy(numpy, value)
-    if (jax := sys.modules.get("jax")) and isinstance(value, jax.Array):
-        # It can be on another device, or on several.
-        return value if value.devices() == {jax.devices("cpu")[0]} else numpy.asarray(value), None, None
     return None
 
 

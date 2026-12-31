@@ -4,7 +4,7 @@ State on 31 December 2026. For whoever goes on with it, a person or an agent. Th
 and writes, what it promises, and how to build and test it.
 
 - **What it is.** Arrays of ASDF files, such as the images of the Roman Space Telescope, into tensors and back, in Rust,
-  without the library asdf and NumPy. It stands on [bolide](https://github.com/astroai/bolide) at `8983c4bd`.
+  without the library asdf and NumPy. It stands on [bolide](https://github.com/astroai/bolide) at `f2cd08b8`.
 - **State.** Its tests pass on Linux. All 181 arrays of an image, a mosaic and a segmentation of Roman equal those of asdf,
   bit by bit. Random files are the same whether asdf or torchasdf has written them, and whichever reads them. It is not on
   PyPI.
@@ -20,8 +20,8 @@ and writes, what it promises, and how to build and test it.
 
 1. ASDF within FITS, as from Webb, needs torchfits 2.0. Arrays that repeat the same bytes (strides of 0) are an error,
    as the schema of the standard has it.
-2. `device=` is for PyTorch only, and tensors on a GPU come through the memory of the machine. Both are for bolide.
-3. LZ4 frames are read and written with `lz4_flex`, until bolide has a codec for them.
-4. io-harness has no questions about it, and the wheels for the Mac, ARM and Windows have not run anywhere.
-5. A new commit of bolide has to be taken by all libraries that stand on it at the same time. bolide's own `HANDOFF.md`
+2. Tensors on a GPU come through the memory of the machine, and no machine with a GPU has run this. For JAX, two devices
+   of the CPU stand for others in the tests.
+3. io-harness has no questions about it, and the wheels for the Mac, ARM and Windows have not run anywhere.
+4. A new commit of bolide has to be taken by all libraries that stand on it at the same time. bolide's own `HANDOFF.md`
    has the list.

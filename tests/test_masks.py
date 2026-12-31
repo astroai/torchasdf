@@ -197,6 +197,23 @@ def test_other_libraries(tmp_path):
     assert np.isclose(total, array.sum())
 
 
+def test_gradients(tmp_path):
+    """What has no value adds nothing to them, and what was learned goes to a file."""
+    array = masked((50, 4), "<f4")
+    file = torchasdf.open(write(tmp_path / "a.asdf", {"a": array}))
+    values, mask = file["a"].read(masked=True)
+    (torch.where(mask, 0, values.requires_grad_()) ** 2).sum().backward()
+    wanted = np.where(array.mask, 0, 2 * array.data)
+    np.testing.assert_array_equal(values.grad.numpy(), wanted)
+    torchasdf.write(tmp_path / "b.asdf", {"a": torchasdf.Masked(values, mask), "grad": values.grad})
+    learned = torchasdf.open(tmp_path / "b.asdf", "jax")
+    np.testing.assert_array_equal(learned["grad"][...], wanted)
+    jax = pytest.importorskip("jax")
+    values, mask = learned["a"].read(masked=True)
+    made = jax.grad(lambda values: (jax.numpy.where(mask, 0, values) ** 2).sum())(values)
+    np.testing.assert_array_equal(made, wanted)
+
+
 def test_as_the_library_asdf_has_them(tmp_path):
     """Numbers for no value, and `null` in a list, are things that others write."""
     text = """

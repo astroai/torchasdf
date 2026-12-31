@@ -8,6 +8,7 @@ use std::sync::Arc;
 use bolide_base::array::Shared;
 use bolide_base::lock::Lock;
 use bolide_base::publish::Draft;
+use bolide_base::python::index::Selection;
 use bolide_base::python::{Library, View, os_error};
 use bolide_base::{Array, DType, Error};
 use bolide_far::python::away;
@@ -15,8 +16,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyComplex, PyDict, PyFloat, PyInt, PyList, PySet, PyString, PyTuple};
 
-use super::give::{Goal, Wish, read_all};
-use super::select::Selection;
+use super::give::{Wish, read_all};
 use super::{Dataset, File, Inner, plain};
 use crate::array::{Description, Field, Kind, Place, Type, dense, is_array};
 use crate::blocks::Codec;
@@ -530,7 +530,7 @@ impl<'py> Builder<'py> {
             (None, Some(_)) if about.shape.len() > about.outer => {
                 // It can be one for whole records, and has fewer axes then.
                 let all = Selection::of(self.py.Ellipsis().bind(self.py), &about.shape)?;
-                let wish = Wish::new(&dataset.file.goal, None, None, true, None)?;
+                let wish = Wish::new(Library::Nobody.into(), true, None)?;
                 let parts = read_all(&dataset.file, self.py, &[(dataset, all)], &wish)?;
                 let mask = parts.into_iter().flatten().find_map(|(_, mask)| mask);
                 let mask = mask.ok_or_else(|| Error::Internal("the mask was not read".into()))?;
@@ -643,7 +643,7 @@ impl<'py> Builder<'py> {
         }
         let objects: Vec<_> = foreign.iter().map(|(_, object, _)| object).collect();
         let data = self.py.import("torchasdf._asdf")?.getattr("dump")?.call1((objects, self.tree.is_old()))?;
-        let file = File::new(&data, Goal { library: Library::Nobody, device: None })?.0;
+        let file = File::new(&data, Library::Nobody.into())?.0;
         let tree = &file.layout.tree;
         let lost = || Error::Internal("the library asdf has written something else".into());
         let objects = tree.find("objects").and_then(|id| tree.list(id)).ok_or_else(lost)?;
@@ -745,7 +745,7 @@ fn take<'py>(object: &Bound<'py, PyAny>, path: &str) -> PyResult<Taken<'py>> {
     } else if !taken.is_none() {
         return Ok(Taken::Plain(taken));
     }
-    let view = match View::of(&memory) {
+    let view = match View::fetch(&memory) {
         Ok(view) => view,
         Err(error) if error.is_instance_of::<PyTypeError>(py) && mask.is_none() => return Ok(Taken::Unknown),
         Err(error) => return Err(error),

@@ -116,6 +116,16 @@ def test_damaged_files_raise_errors(tmp_path, monkeypatch, packing):
     assert fine and failed
 
 
+def test_an_array_with_several_names(tmp_path):
+    array = np.arange(5)
+    file = torchasdf.open(write(tmp_path / "a.asdf", {"a": array, "b": {"c": [array, 1]}, "d": array}))
+    assert sorted(file.arrays()) == ["a", "b/c/0", "d"]
+    # Each of these lists has the one before it ten times.
+    lists = "".join(f"l{i}: &l{i} [{', '.join([f'*l{i - 1}'] * 10)}]\n" for i in range(1, 30))
+    text = f"l0: &l0 [!core/ndarray-1.1.0 [1, 2]]\n{lists}"
+    assert list(tree_of(text).arrays()) == ["l0/0"]
+
+
 def test_checksums(tmp_path):
     path = write(tmp_path / "a.asdf", {"a": np.arange(1000), "b": np.arange(5000.0)})
     assert torchasdf.open(path).check() == []

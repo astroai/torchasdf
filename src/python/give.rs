@@ -2,14 +2,14 @@
 
 use std::sync::Arc;
 
-use bolide_base::python::Library;
+use bolide_base::python::index::Selection;
+use bolide_base::python::{Delivery, Goal};
 use bolide_base::{Array, DType, Error};
 use bolide_far::python::away;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt};
 
-use super::select::Selection;
 use super::{Dataset, Inner, plain};
 use crate::array::{Description, Kind, Type};
 use crate::blocks::Layout;
@@ -17,63 +17,23 @@ use crate::mask::{fill, read_masked};
 use crate::read::{Wanted, read};
 use crate::tree::{Float, Value};
 
-/// What tensors are made, and where.
-pub struct Goal {
-    pub library: Library,
-    /// A device of PyTorch, if it is not the memory of this computer.
-    pub device: Option<Py<PyAny>>,
-}
-
-impl Goal {
-    pub fn new(library: Library, device: Option<Bound<'_, PyAny>>) -> PyResult<Goal> {
-        let Some(device) = device else { return Ok(Goal { library, device: None }) };
-        if library != Library::PyTorch {
-            return Err(PyTypeError::new_err(
-                "device is for tensors of PyTorch. jax.device_put brings arrays of JAX to a GPU",
-            ));
-        }
-        let device = device.py().import("torch")?.getattr("device")?.call1((device,))?;
-        let is_here = device.getattr("type")?.extract::<String>()? == "cpu";
-        Ok(Goal { library, device: (!is_here).then(|| device.unbind()) })
-    }
-
-    pub fn clone_ref(&self, py: Python<'_>) -> Goal {
-        Goal { library: self.library, device: self.device.as_ref().map(|device| device.clone_ref(py)) }
-    }
-
-    fn give<'py>(&self, py: Python<'py>, array: Array, kind: Kind) -> PyResult<Bound<'py, PyAny>> {
-        match (kind, &self.device) {
-            (Kind::Number(_), Some(device)) => array.into_torch_on(device.bind(py)),
-            (Kind::Number(_), None) => array.into_python(py, self.library),
-            _ => plain::texts(py, &array, kind, self.library),
-        }
-    }
-}
-
 /// What somebody has said about the answer to one request.
-#[derive(Default)]
 pub struct Wish {
-    /// None for that of the file.
-    goal: Option<Goal>,
+    goal: Goal,
     /// Whether masks come with the numbers.
     is_masked: bool,
     /// What to have in the place of elements without a value.
     fill: Option<Value>,
 }
 
+impl From<Goal> for Wish {
+    fn from(goal: Goal) -> Wish {
+        Wish { goal, is_masked: false, fill: None }
+    }
+}
+
 impl Wish {
-    pub fn new(
-        before: &Goal,
-        library: Option<Bound<'_, PyAny>>,
-        device: Option<Bound<'_, PyAny>>,
-        is_masked: bool,
-        fill: Option<Bound<'_, PyAny>>,
-    ) -> PyResult<Wish> {
-        let mut goal = None;
-        if library.is_some() || device.is_some() {
-            let library = library.map_or(Ok(before.library), |library| Library::of(&library))?;
-            goal = Some(Goal::new(library, device)?);
-        }
+    pub fn new(goal: Goal, is_masked: bool, fill: Option<Bound<'_, PyAny>>) -> PyResult<Wish> {
         Ok(Wish { goal, is_masked, fill: fill.map(|fill| number(&fill)).transpose()? })
     }
 }
@@ -119,16 +79,26 @@ fn leaves(about: &Description, found: &mut Vec<Description>) -> bolide_base::Res
     fields.iter().try_for_each(|field| leaves(&about.field(&field.name)?, found))
 }
 
+/// An error if nobody can have such tensors, before anything is read for them.
+fn check(py: Python<'_>, goal: &Goal, of: &Type) -> PyResult<()> {
+    match of {
+        Type::One { kind: Kind::Number(dtype), .. } => goal.check(py, *dtype),
+        Type::One { .. } => Ok(()),
+        Type::Record { fields, .. } => fields.iter().try_for_each(|field| check(py, goal, &field.of)),
+    }
+}
+
 /// The elements of a [`Dataset`], or of one field of its records, and which of them have no value.
 pub type Part = (Array, Option<Array>);
 
-/// Read a part of each of several arrays at once. The answer has what [`give`] needs.
+/// Read a part of each of several arrays at once. The answer has what a [`Giver`] needs.
 pub fn read_all(
     file: &Inner,
     py: Python<'_>,
     wanted: &[(&Dataset, Selection)],
     wish: &Wish,
 ) -> PyResult<Vec<Vec<Part>>> {
+    wanted.iter().try_for_each(|(dataset, _)| check(py, &wish.goal, &dataset.about.of))?;
     away(py, || {
         file.file.with(|open| {
             let mut parts: Vec<Vec<(Selection, Description)>> = vec![];
@@ -146,7 +116,9 @@ pub fn read_all(
                 let mut found = vec![];
                 leaves(&about, &mut found)?;
                 let axes = about.shape.len();
-                parts.push(found.into_iter().map(|leaf| (selection.with_axes(&leaf.shape[axes..]), leaf)).collect());
+                parts.push(
+                    found.into_iter().map(|leaf| (selection.clone().with_axes(&leaf.shape[axes..]), leaf)).collect(),
+                );
             }
             let all: Vec<Wanted> = parts
                 .iter()
@@ -172,33 +144,47 @@ pub fn read_all(
     })
 }
 
-/// A tensor, or a dict of them for records.
-pub fn give<'py>(
+/// Tensors of what [`read_all`] has read, one after the other.
+pub struct Giver<'py, 'a, P> {
     py: Python<'py>,
-    of: &Type,
-    parts: &mut impl Iterator<Item = Part>,
-    file: &Goal,
-    wish: &Wish,
-) -> PyResult<Bound<'py, PyAny>> {
-    match of {
-        Type::One { kind, .. } => {
-            let goal = wish.goal.as_ref().unwrap_or(file);
-            let (array, mask) = parts.next().expect("there is one for each field");
-            let values = goal.give(py, array, *kind)?;
-            match mask {
-                Some(mask) if wish.is_masked => {
-                    let mask = goal.give(py, mask, Kind::Number(DType::Bool))?;
-                    plain::types(py)?.getattr("Masked")?.call1((values, mask))
+    wish: &'a Wish,
+    delivery: Delivery<'py>,
+    parts: P,
+}
+
+impl<'py, 'a, P: Iterator<Item = Part>> Giver<'py, 'a, P> {
+    pub fn new(py: Python<'py>, wish: &'a Wish, parts: P) -> Giver<'py, 'a, P> {
+        Giver { py, wish, delivery: wish.goal.begin(py), parts }
+    }
+
+    /// The next tensor, or a dict of them for records.
+    pub fn give(&mut self, of: &Type) -> PyResult<Bound<'py, PyAny>> {
+        match of {
+            Type::One { kind, .. } => {
+                let (array, mask) = self.parts.next().expect("there is one for each field");
+                let values = match kind {
+                    Kind::Number(_) => self.delivery.give(array)?,
+                    _ => plain::texts(self.py, &array, *kind, self.wish.goal.library())?,
+                };
+                match mask {
+                    Some(mask) if self.wish.is_masked => {
+                        plain::types(self.py)?.getattr("Masked")?.call1((values, self.delivery.give(mask)?))
+                    }
+                    _ => Ok(values),
                 }
-                _ => Ok(values),
+            }
+            Type::Record { fields, .. } => {
+                let dict = PyDict::new(self.py);
+                for field in fields {
+                    dict.set_item(&field.name, self.give(&field.of)?)?;
+                }
+                Ok(dict.into_any())
             }
         }
-        Type::Record { fields, .. } => {
-            let dict = PyDict::new(py);
-            for field in fields {
-                dict.set_item(&field.name, give(py, &field.of, parts, file, wish)?)?;
-            }
-            Ok(dict.into_any())
-        }
+    }
+
+    /// Wait until all of them have arrived.
+    pub fn finish(self) -> PyResult<()> {
+        self.delivery.finish()
     }
 }

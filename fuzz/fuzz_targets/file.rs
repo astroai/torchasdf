@@ -14,7 +14,7 @@ use std::sync::Arc;
 use torchasdf::array::{Description, Type, is_array};
 use torchasdf::file::File;
 use torchasdf::mask::read_masked;
-use torchasdf::read::{Axis, Open, Wanted, check, read};
+use torchasdf::read::{Open, Span, Wanted, check, read};
 use torchasdf::tree::{Id, Tree, Value};
 use torchasdf::yaml;
 
@@ -31,13 +31,13 @@ fn leaves(about: Description, found: &mut Vec<Description>) {
     }
 }
 
-fn bytes_of(open: &Open, of: &Description, axes: Vec<Axis>) -> Result<Vec<u8>> {
+fn bytes_of(open: &Open, of: &Description, axes: Vec<Span>) -> Result<Vec<u8>> {
     let shape = axes.iter().map(|axis| axis.count).collect();
     Ok(read(open, &[Wanted { of, boxes: vec![axes], shape }])?[0].bytes().to_vec())
 }
 
 /// Which elements have no value.
-fn mask_of(open: &Open, of: &Description, axes: Vec<Axis>) -> Result<Option<Vec<u8>>> {
+fn mask_of(open: &Open, of: &Description, axes: Vec<Span>) -> Result<Option<Vec<u8>>> {
     let shape = axes.iter().map(|axis| axis.count).collect();
     let made = read_masked(open, &[Wanted { of, boxes: vec![axes], shape }])?;
     Ok(made[0].1.as_ref().map(|mask| mask.bytes().to_vec()))
@@ -92,8 +92,7 @@ fn look(open: &Open, seed: u64) -> Result<()> {
         if count * size as u64 > MOST || count == 0 {
             continue;
         }
-        let axes = about.shape.iter().map(|len| Axis { start: 0, count: *len as usize, step: 1 });
-        let axes: Vec<Axis> = axes.collect();
+        let axes: Vec<_> = about.shape.iter().map(|len| Span::all(*len)).collect();
         let Ok(all) = bytes_of(open, about, axes.clone()) else { continue };
         let mask = mask_of(open, about, axes);
         // A part that depends on the bytes of the file.
@@ -104,13 +103,12 @@ fn look(open: &Open, seed: u64) -> Result<()> {
         };
         let part = about.shape.iter().map(|&len| {
             let (start, step) = (next(len), 1 + next(3));
-            Axis { start, count: 1 + next((len - start).div_ceil(step)) as usize, step }
+            Span { start, count: 1 + next((len - start).div_ceil(step)) as usize, step }
         });
-        let part: Vec<Axis> = part.collect();
+        let part: Vec<Span> = part.collect();
         let mut places = vec![0];
         for (axis, &len) in part.iter().zip(&about.shape) {
-            let indices = (0..axis.count as u64).map(|i| axis.start + i * axis.step);
-            places = places.iter().flat_map(|place| indices.clone().map(move |i| place * len + i)).collect();
+            places = places.iter().flat_map(|place| axis.places().map(move |i| place * len + i)).collect();
         }
         let wanted: Vec<u8> = places.iter().flat_map(|&i| &all[i as usize * size..][..size]).copied().collect();
         assert!(bytes_of(open, about, part.clone()).expect("all of it could be read") == wanted);

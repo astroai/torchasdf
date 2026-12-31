@@ -2,13 +2,13 @@
 
 mod give;
 mod plain;
-mod select;
 mod write;
 
 use std::sync::Arc;
 
 use bolide_base::file::Bytes;
-use bolide_base::python::Library;
+use bolide_base::python::index::Selection;
+use bolide_base::python::{Goal, Library};
 use bolide_base::{Error, recent};
 use bolide_far::python::{Given, away};
 use pyo3::exceptions::{PyFileNotFoundError, PyKeyError, PyPermissionError, PyTypeError, PyValueError};
@@ -19,8 +19,7 @@ use crate::array::{Description, Kind, Place, Type};
 use crate::blocks::Layout;
 use crate::file::{File as Source, Finder, Found};
 use crate::read::check;
-use give::{Goal, Wish, describe, give, read_all};
-use select::Selection;
+use give::{Giver, Wish, describe, read_all};
 
 struct Inner {
     file: Source,
@@ -52,7 +51,10 @@ impl Dataset {
 
     fn get<'py>(&self, py: Python<'py>, selection: Selection, wish: &Wish) -> PyResult<Bound<'py, PyAny>> {
         let parts = read_all(&self.file, py, &[(self, selection)], wish)?;
-        give(py, &self.about.of, &mut parts.into_iter().flatten(), &self.file.goal, wish)
+        let mut giver = Giver::new(py, wish, parts.into_iter().flatten());
+        let made = giver.give(&self.about.of)?;
+        giver.finish()?;
+        Ok(made)
     }
 }
 
@@ -139,7 +141,7 @@ impl Dataset {
                 Bound::new(py, Dataset { file: self.file.clone(), names: self.names.clone(), about })?.into_any()
             );
         }
-        self.get(py, Selection::of(key, &self.about.shape)?, &Wish::default())
+        self.get(py, Selection::of(key, &self.about.shape)?, &self.file.goal.clone().into())
     }
 
     /// Read a part for another library, or to another device, than the file has. Without an index it is everything.
@@ -151,14 +153,14 @@ impl Dataset {
         &self,
         py: Python<'py>,
         index: Option<Bound<'py, PyAny>>,
-        library: Option<Bound<'py, PyAny>>,
+        library: Option<Library>,
         device: Option<Bound<'py, PyAny>>,
         masked: bool,
         fill: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let index = index.unwrap_or_else(|| py.Ellipsis().into_bound(py));
         let selection = Selection::of(&index, &self.about.shape)?;
-        self.get(py, selection, &Wish::new(&self.file.goal, library, device, masked, fill)?)
+        self.get(py, selection, &Wish::new(self.file.goal.or(library, device)?, masked, fill)?)
     }
 
     /// Many boxes of the same size, for example random crops of an image, as one tensor with a new first axis.
@@ -170,14 +172,14 @@ impl Dataset {
     fn crops<'py>(
         &self,
         starts: &Bound<'py, PyAny>,
-        size: Vec<u64>,
-        library: Option<Bound<'py, PyAny>>,
+        size: Vec<usize>,
+        library: Option<Library>,
         device: Option<Bound<'py, PyAny>>,
         masked: bool,
         fill: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let selection = Selection::crops(starts, &size, &self.about.shape)?;
-        self.get(starts.py(), selection, &Wish::new(&self.file.goal, library, device, masked, fill)?)
+        self.get(starts.py(), selection, &Wish::new(self.file.goal.or(library, device)?, masked, fill)?)
     }
 
     fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
@@ -237,9 +239,12 @@ impl File {
     ) -> PyResult<Bound<'py, PyDict>> {
         let wanted: Vec<_> = datasets.iter().zip(parts).collect();
         let dict = PyDict::new(py);
-        for (parts, dataset) in read_all(&self.0, py, &wanted, wish)?.into_iter().zip(datasets) {
-            dict.set_item(dataset.path(), give(py, &dataset.about.of, &mut parts.into_iter(), &self.0.goal, wish)?)?;
+        let parts = read_all(&self.0, py, &wanted, wish)?;
+        let mut giver = Giver::new(py, wish, parts.into_iter().flatten());
+        for dataset in datasets {
+            dict.set_item(dataset.path(), giver.give(&dataset.about.of)?)?;
         }
+        giver.finish()?;
         Ok(dict)
     }
 }
@@ -298,7 +303,7 @@ impl File {
                 Some(path) => path?.into_pyobject(py)?.into_any(),
                 None => beside(me.0.source.bind(py), other)?,
             };
-            Bound::new(py, File::new(&source, me.0.goal.clone_ref(py))?)?
+            Bound::new(py, File::new(&source, me.0.goal.clone())?)?
         };
         // In such a path, `~1` is a slash in a name.
         let unquote = py.import("urllib.parse")?.getattr("unquote")?;
@@ -321,7 +326,7 @@ impl File {
         py: Python<'py>,
         paths: Vec<String>,
         index: Option<Bound<'py, PyAny>>,
-        library: Option<Bound<'py, PyAny>>,
+        library: Option<Library>,
         device: Option<Bound<'py, PyAny>>,
         masked: bool,
         fill: Option<Bound<'py, PyAny>>,
@@ -330,7 +335,7 @@ impl File {
         let datasets = self.datasets(&paths)?;
         let parts = datasets.iter().map(|dataset| Selection::of(&index, &dataset.about.shape));
         let parts = parts.collect::<PyResult<_>>()?;
-        self.read_parts(py, &datasets, parts, &Wish::new(&self.0.goal, library, device, masked, fill)?)
+        self.read_parts(py, &datasets, parts, &Wish::new(self.0.goal.or(library, device)?, masked, fill)?)
     }
 
     /// The same boxes of several arrays, as `Dataset.crops` has them.
@@ -340,8 +345,8 @@ impl File {
         &self,
         paths: Vec<String>,
         starts: &Bound<'py, PyAny>,
-        size: Vec<u64>,
-        library: Option<Bound<'py, PyAny>>,
+        size: Vec<usize>,
+        library: Option<Library>,
         device: Option<Bound<'py, PyAny>>,
         masked: bool,
         fill: Option<Bound<'py, PyAny>>,
@@ -349,7 +354,7 @@ impl File {
         let datasets = self.datasets(&paths)?;
         let parts = datasets.iter().map(|dataset| Selection::crops(starts, &size, &dataset.about.shape));
         let parts = parts.collect::<PyResult<_>>()?;
-        self.read_parts(starts.py(), &datasets, parts, &Wish::new(&self.0.goal, library, device, masked, fill)?)
+        self.read_parts(starts.py(), &datasets, parts, &Wish::new(self.0.goal.or(library, device)?, masked, fill)?)
     }
 
     /// Compare all blocks with their checksums. The answer has the numbers of those that are not as they were written.
@@ -368,15 +373,15 @@ impl File {
 
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let open = py.import("torchasdf._native")?.getattr("open")?;
-        let goal = &self.0.goal;
-        let device = goal.device.as_ref().map(|device| device.bind(py).str()).transpose()?;
-        (open, (&self.0.source, goal.library.name(), device).into_pyobject(py)?).into_pyobject(py)
+        let (library, device) = self.0.goal.names(py)?;
+        (open, (&self.0.source, library, device).into_pyobject(py)?).into_pyobject(py)
     }
 }
 
 /// Open a path, an address such as "https://…" or "s3://…", a file that is open in Python, or bytes. `library` says
-/// what tensors are made: "torch", "jax", "numpy", or None for arrays that any library can take. PyTorch can have
-/// them on another `device`.
+/// what tensors are made: "torch", "jax", "numpy", or None for arrays that any library can take. PyTorch and
+/// JAX can have them on another `device`, such as "cuda:1", which for JAX can also be one of `jax.devices()` or a
+/// sharding.
 #[pyfunction]
 #[pyo3(signature = (source, library=Library::PyTorch, device=None))]
 fn open(source: &Bound<'_, PyAny>, library: Library, device: Option<Bound<'_, PyAny>>) -> PyResult<File> {
