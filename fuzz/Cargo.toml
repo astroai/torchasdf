@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 # The same commit as in ../Cargo.toml.
-bolide-base = { git = "https://github.com/astroai/bolide", rev = "f2cd08b854a43e782c61a31de2e2fe20009fdc38" }
+bolide-base = { git = "https://github.com/astroai/bolide", rev = "34f15bceb1d11976e28ffef66580c4eb76015b34" }
 libfuzzer-sys = "0.4"
 torchasdf = { path = ".." }
 

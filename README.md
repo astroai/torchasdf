@@ -114,7 +114,9 @@ It says so in an error if a file is ASDF within FITS, as from Webb, or has array
   bit with those of asdf, and the tests do so with files of all types, and with random ones that either has written.
 - A damaged file gives an error, or the numbers that are in it. `file.check()` compares the blocks with their checksums.
 - One call reads one version of the file, also while another program writes to it. If the array has another shape or
-  type since the file was opened, that is an error, and so is a copy from a file that has changed.
+  type since the file was opened, that is an error, and so is a copy from a file that has changed. Only Linux tells
+  that a write over the bytes of a file is under way, so on macOS and Windows a read can have some of the old ones and
+  some of the new ones then. A new file in the place of the old one, as `write` makes it, is safe everywhere.
 - Files and datasets can go to other processes, so that they work in a `DataLoader` with workers.
 
 ## Install
