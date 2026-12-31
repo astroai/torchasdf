@@ -28,6 +28,7 @@ MORE = {
     "libdeflate-sys": ["LICENSE", "libdeflate/COPYING"],
     "saphyr-parser": ["LICENSE"],
     "snap": ["COPYING"],
+    "twox-hash": ["LICENSE.txt"],
     "windows-link": ["license-mit"],
     "windows-sys": ["license-mit"],
     "zstd-sys": ["LICENSE", "LICENSE.BSD-3-Clause", "zstd/LICENSE"],

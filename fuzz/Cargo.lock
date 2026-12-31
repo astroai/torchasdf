@@ -224,6 +224,9 @@ name = "lz4_flex"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3c60ef283d6bf3869b85affecc9245a1ea7ca0c428df9a4e201c2a8bf06d8c"
+dependencies = [
+ "twox-hash",
+]
 
 [[package]]
 name = "md-5"
@@ -327,12 +330,13 @@ dependencies = [
 
 [[package]]
 name = "torchasdf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bolide-base",
  "bolide-codecs",
  "bolide-far",
  "bolide-gather",
+ "lz4_flex",
  "md-5",
  "saphyr-parser",
 ]
@@ -345,6 +349,12 @@ dependencies = [
  "libfuzzer-sys",
  "torchasdf",
 ]
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typenum"

@@ -1,5 +1,7 @@
 """Everything that the library asdf can write is the same here."""
 
+import importlib.util
+
 import asdf
 import numpy as np
 import pytest
@@ -12,6 +14,8 @@ TYPES = [
     *("<f2", ">f2", "<f4", ">f4", "<f8", ">f8", "<c8", ">c8", "<c16", ">c16"),
 ]
 PACKINGS = [None, "zlib", "bzp2", "lz4"]
+if importlib.util.find_spec("asdf_compression"):
+    PACKINGS += ["lz4f", "zstd", "blsc"]
 
 
 def numbers(shape, dtype, seed=0):

@@ -81,7 +81,7 @@ def test_arrays_that_the_file_describes_in_a_wrong_way(tmp_path):
         *("shape: [2], source: other.asdf", "shape: [2], datatype: [ascii, 9999999999999]"),
     ):
         with pytest.raises((ValueError, OSError, NotImplementedError)):
-            array(about)
+            array(about)[...]
 
 
 @pytest.mark.parametrize("packing", PACKINGS)

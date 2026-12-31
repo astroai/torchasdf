@@ -7,16 +7,16 @@ use bolide_base::{Error, Result, Source};
 
 use crate::tree::Tree;
 
-const MAGIC: &[u8] = b"\xd3BLK";
-const INDEX: &[u8] = b"#ASDF BLOCK INDEX";
+pub(crate) const MAGIC: &[u8] = b"\xd3BLK";
+pub(crate) const INDEX: &[u8] = b"#ASDF BLOCK INDEX";
 /// The parts of the head of a block that every version has: magic, its length, flags, codec, three sizes, a checksum.
-const HEAD: usize = 4 + 2 + 48;
+pub(crate) const HEAD: usize = 4 + 2 + 48;
 /// So much of a file is read first. The trees of Roman images have 70 KB.
 pub const FIRST: u64 = 128 << 10;
 /// No tree is longer. A damaged file could have none, and gigabytes behind that.
 const LONGEST: u64 = 256 << 20;
 /// The library asdf reads no more blocks either.
-const MOST: usize = 1 << 16;
+pub(crate) const MOST: usize = 1 << 16;
 
 /// How the bytes of a block are packed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -25,16 +25,48 @@ pub enum Codec {
     Zlib,
     Bzip2,
     Lz4,
+    /// The next three are of the package asdf-compression. This one has frames of LZ4.
+    Lz4Frame,
+    Zstd,
+    /// One chunk of Blosc 1.
+    Blosc,
 }
 
 impl Codec {
+    pub const PACKED: [Codec; 6] = [Codec::Zlib, Codec::Bzip2, Codec::Lz4, Codec::Lz4Frame, Codec::Zstd, Codec::Blosc];
+
+    /// What the library asdf calls it, which is also what the head of a block says.
     pub fn name(self) -> Option<&'static str> {
         match self {
             Codec::Plain => None,
             Codec::Zlib => Some("zlib"),
             Codec::Bzip2 => Some("bzp2"),
             Codec::Lz4 => Some("lz4"),
+            Codec::Lz4Frame => Some("lz4f"),
+            Codec::Zstd => Some("zstd"),
+            Codec::Blosc => Some("blsc"),
         }
+    }
+
+    pub fn named(name: &str) -> Result<Codec> {
+        let found = Codec::PACKED.into_iter().find(|codec| codec.name() == Some(name));
+        found.ok_or_else(|| {
+            let names: Vec<_> = Codec::PACKED.iter().filter_map(|codec| codec.name()).collect();
+            Error::Argument(format!("there is no compression {name:?}, but {}", names.join(", ")))
+        })
+    }
+
+    /// The four letters in the head of a block.
+    pub fn label(self) -> [u8; 4] {
+        let mut label = [0; 4];
+        let name = self.name().unwrap_or_default().as_bytes();
+        label[..name.len()].copy_from_slice(name);
+        label
+    }
+
+    /// Whether a piece is unpacked in less than a millisecond, because there are many in a long block.
+    pub fn is_in_pieces(self) -> bool {
+        matches!(self, Codec::Lz4 | Codec::Blosc)
     }
 }
 
@@ -54,21 +86,18 @@ pub struct Block {
     /// The first byte of the next block, if there is one.
     end: u64,
     /// It goes on up to the end of the file, and is the last one.
-    is_open: bool,
+    pub is_open: bool,
 }
 
 impl Block {
     pub fn codec(&self) -> Result<Codec> {
-        Ok(match &self.label {
-            b"\0\0\0\0" => Codec::Plain,
-            b"zlib" => Codec::Zlib,
-            b"bzp2" => Codec::Bzip2,
-            b"lz4\0" => Codec::Lz4,
-            other => {
-                let name = String::from_utf8_lossy(other);
-                let name = name.trim_end_matches('\0');
-                return Err(Error::Unsupported(format!("a block of this file is packed with {name:?}")));
-            }
+        if self.label == [0; 4] {
+            return Ok(Codec::Plain);
+        }
+        Codec::PACKED.into_iter().find(|codec| codec.label() == self.label).ok_or_else(|| {
+            let name = String::from_utf8_lossy(&self.label);
+            let name = name.trim_end_matches('\0');
+            Error::Unsupported(format!("a block of this file is packed with {name:?}"))
         })
     }
 }
@@ -84,11 +113,19 @@ pub struct Piece {
     pub size: u64,
 }
 
+/// How a block is unpacked: together its pieces have all of its bytes, in order, and none lies outside of the file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pieces {
+    pub list: Vec<Piece>,
+    /// The head of a chunk of Blosc whose blocks are the pieces.
+    pub head: Option<[u8; 16]>,
+}
+
 /// What the beginning of a file and the heads of its blocks say.
 pub struct Layout {
     pub tree: Tree,
     pub blocks: Vec<Block>,
-    pieces: Vec<Lock<Option<Arc<Vec<Piece>>>>>,
+    pieces: Vec<Lock<Option<Arc<Pieces>>>>,
 }
 
 fn damaged<T>(what: impl std::fmt::Display) -> Result<T> {
@@ -169,8 +206,8 @@ impl Layout {
         100 * self.tree.len() + 150 * self.blocks.len()
     }
 
-    /// The pieces of a block, in order. Together they have all of its bytes, and none lies outside of the file.
-    pub fn pieces(&self, file: &dyn Source, number: usize) -> Result<Arc<Vec<Piece>>> {
+    /// The pieces of a block.
+    pub fn pieces(&self, file: &dyn Source, number: usize) -> Result<Arc<Pieces>> {
         if let Some(pieces) = &*self.pieces[number].lock() {
             return Ok(pieces.clone());
         }
@@ -307,19 +344,71 @@ fn by_index(file: &dyn Source, first: u64) -> Result<Option<Vec<Block>>> {
 const MOST_OF_DEFLATE: u64 = 1032;
 /// Nor BZIP2: a block of its 900,000 numbers can take 40 bytes, and 5 of the numbers can stand for 259 bytes.
 const MOST_OF_BZIP2: u64 = 1_200_000;
+/// Nor LZ4, where each further byte of a length stands for so many.
+const MOST_OF_LZ4: u64 = 255;
+/// Nor Zstandard: a block of 128 KB takes at least 4 bytes. Blosc packs with it at best.
+const MOST_OF_ZSTD: u64 = 1 << 15;
 
-fn pieces_of(file: &dyn Source, block: &Block) -> Result<Vec<Piece>> {
+fn pieces_of(file: &dyn Source, block: &Block) -> Result<Pieces> {
     let Block { at, used, size, .. } = *block;
-    let most = match block.codec()? {
+    let codec = block.codec()?;
+    let most = match codec {
         Codec::Plain => 1,
         Codec::Zlib => MOST_OF_DEFLATE,
         Codec::Bzip2 => MOST_OF_BZIP2,
-        Codec::Lz4 => return lz4_pieces(file, block),
+        Codec::Lz4 | Codec::Lz4Frame => MOST_OF_LZ4,
+        Codec::Zstd | Codec::Blosc => MOST_OF_ZSTD,
     };
     if size > used.saturating_mul(most) {
         return damaged("a block claims to be larger than it can be");
     }
-    Ok(if size == 0 { vec![] } else { vec![Piece { at, used, first: 0, size }] })
+    match codec {
+        Codec::Lz4 => return Ok(Pieces { list: lz4_pieces(file, block)?, head: None }),
+        Codec::Blosc => {
+            if let Some(pieces) = blosc_pieces(file, block)? {
+                return Ok(pieces);
+            }
+        }
+        _ => {}
+    }
+    let list = if size == 0 { vec![] } else { vec![Piece { at, used, first: 0, size }] };
+    Ok(Pieces { list, head: None })
+}
+
+/// The blocks of a chunk of Blosc, which are unpacked one by one. None if it is not one of the usual kind, or damaged:
+/// then it is unpacked as a whole, or that is an error.
+fn blosc_pieces(file: &dyn Source, block: &Block) -> Result<Option<Pieces>> {
+    /// Both kinds of sorted bytes at once stand for Blosc 2, and the third bit for bytes that are not packed.
+    const IS_NEW: u8 = 1 | 4;
+    const IS_COPY: u8 = 2;
+    let mut head = [0; 16];
+    if block.used < head.len() as u64 || block.size == 0 {
+        return Ok(None);
+    }
+    file.read_at(&mut head, block.at)?;
+    let long = |from: usize| u64::from(u32::from_le_bytes(head[from..from + 4].try_into().unwrap()));
+    let (flags, all, each) = (head[2], long(4), long(8));
+    if flags & IS_NEW == IS_NEW || flags & IS_COPY != 0 || all != block.size || each == 0 {
+        return Ok(None);
+    }
+    let count = all.div_ceil(each);
+    let first = 16 + 4 * count;
+    if count == 1 || first > block.used {
+        return Ok(None);
+    }
+    let starts = file.read_range(block.at + 16..block.at + first)?;
+    let starts: Vec<u64> = starts.as_chunks().0.iter().map(|start| u32::from_le_bytes(*start).into()).collect();
+    if starts.iter().any(|start| !(first..block.used).contains(start)) {
+        return Ok(None);
+    }
+    // Several threads have written them, so they can be in any order. Each ends where the next one begins.
+    let mut sorted = starts.clone();
+    sorted.sort_unstable();
+    let list = starts.iter().zip(0..).map(|(&start, i)| {
+        let end = sorted.get(sorted.partition_point(|other| *other <= start)).copied().unwrap_or(block.used);
+        Piece { at: block.at + start, used: end - start, first: i * each, size: each.min(all - i * each) }
+    });
+    Ok(Some(Pieces { list: list.collect(), head: Some(head) }))
 }
 
 /// The library asdf cuts a block into pieces of 4 MB. In front of each are the length of its packed bytes, with the

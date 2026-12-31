@@ -1,4 +1,5 @@
-//! Reads arrays of ASDF files, and parts of them, straight into the memory of tensors.
+//! Reads arrays of ASDF files, and parts of them, straight into the memory of tensors, and writes such files, see
+//! [`write::Document`].
 //!
 //! ```no_run
 //! use torchasdf::array::Description;
@@ -19,7 +20,11 @@
 pub mod array;
 pub mod blocks;
 pub mod file;
+pub mod inline;
+pub mod mask;
 #[cfg(feature = "python")]
 pub mod python;
 pub mod read;
 pub mod tree;
+pub mod write;
+pub mod yaml;

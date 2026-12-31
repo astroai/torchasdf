@@ -7,75 +7,102 @@ use bolide_base::python::Library;
 use bolide_base::{Array, Error};
 use pyo3::PyTypeInfo;
 use pyo3::prelude::*;
-use pyo3::types::{PyComplex, PyDict, PyFloat, PyInt, PyList, PyString};
+use pyo3::types::{PyComplex, PyDict, PyFloat, PyInt, PyList, PyModule, PyString};
 
 use super::{Dataset, Inner};
 use crate::array::{Kind, is_array};
-use crate::tree::{Id, Tree, Value};
+use crate::tree::{Id, Node, Tree, Value, complex};
+
+/// The tag of whole numbers of any length, without its version.
+const INTEGER: &str = "tag:stsci.edu:asdf/core/integer-";
+
+/// The classes in `_types.py`.
+pub fn types(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
+    py.import("torchasdf._types")
+}
 
 /// What the tree has at a node. If the file refers to it from several places, all of them get the same object.
-pub fn object<'py>(py: Python<'py>, file: &Arc<Inner>, id: Id, path: String) -> PyResult<Bound<'py, PyAny>> {
-    Maker { py, file, made: HashMap::new() }.make(id, path)
+/// `names` lead to it from the root.
+pub fn object<'py>(py: Python<'py>, file: &Arc<Inner>, id: Id, names: Vec<String>) -> PyResult<Bound<'py, PyAny>> {
+    Maker { py, file, names, made: HashMap::new() }.make(id)
 }
 
 struct Maker<'a, 'py> {
     py: Python<'py>,
     file: &'a Arc<Inner>,
+    names: Vec<String>,
     made: HashMap<Id, Bound<'py, PyAny>>,
 }
 
-fn below(path: &str, name: &str) -> String {
-    if path.is_empty() { name.into() } else { format!("{path}/{name}") }
-}
-
 impl<'py> Maker<'_, 'py> {
-    fn make(&mut self, id: Id, path: String) -> PyResult<Bound<'py, PyAny>> {
+    fn make(&mut self, id: Id) -> PyResult<Bound<'py, PyAny>> {
         if let Some(made) = self.made.get(&id) {
             return Ok(made.clone());
         }
-        let made = self.build(id, path)?;
+        let made = self.build(id)?;
         self.made.insert(id, made.clone());
         Ok(made)
     }
 
-    fn build(&mut self, id: Id, path: String) -> PyResult<Bound<'py, PyAny>> {
+    /// What is under this name in something that we are looking at.
+    fn below(&mut self, name: &str, id: Id) -> PyResult<Bound<'py, PyAny>> {
+        self.names.push(name.into());
+        let made = self.make(id);
+        self.names.pop();
+        made
+    }
+
+    fn build(&mut self, id: Id) -> PyResult<Bound<'py, PyAny>> {
         let (py, tree) = (self.py, &self.file.layout.tree);
-        // An array that we cannot read is what the file says about it.
+        // An array that we cannot read is what the file says about it. So is one whose name leads to another, which
+        // happens if the keys of a map are both 1 and "1".
         if is_array(tree, id)
-            && let Ok(dataset) = Dataset::new(self.file, path.clone(), vec![])
+            && tree.follow(&self.names) == Some(id)
+            && let Ok(dataset) = Dataset::new(self.file, self.names.clone(), &[])
         {
             return Ok(Bound::new(py, dataset)?.into_any());
         }
         let node = tree.node(id);
+        if node.tag.as_deref().is_some_and(|tag| tag.starts_with(INTEGER))
+            && let Some(digits) = tree.get(id, "string").and_then(|id| tree.text(id))
+            && let Ok(number) = PyInt::type_object(py).call1((digits,))
+        {
+            return Ok(number);
+        }
         Ok(match &node.value {
             Value::Null => py.None().into_bound(py),
             Value::Bool(value) => value.into_pyobject(py)?.to_owned().into_any(),
             Value::Int(number) => number.into_pyobject(py)?.into_any(),
             Value::Long(digits) => PyInt::type_object(py).call1((digits,))?,
             Value::Float(number) => PyFloat::new(py, number.0).into_any(),
-            Value::Text(text) => {
-                let is_complex =
-                    node.tag.as_deref().is_some_and(|tag| tag.starts_with("tag:stsci.edu:asdf/core/complex-"));
-                let number = is_complex.then(|| PyComplex::type_object(py).call1((text,)).ok()).flatten();
-                number.unwrap_or_else(|| PyString::new(py, text).into_any())
-            }
+            Value::Text(text) => match complex(text).filter(|_| tree.is_complex(id)) {
+                Some([real, imaginary]) => PyComplex::from_doubles(py, real, imaginary).into_any(),
+                None => tagged(node, PyString::new(py, text).into_any(), "TaggedStr")?,
+            },
             Value::Time(text) => time(py, text)?.unwrap_or_else(|| PyString::new(py, text).into_any()),
             Value::List(items) => {
                 let list = PyList::empty(py);
                 for (i, item) in items.iter().enumerate() {
-                    list.append(self.make(*item, below(&path, &i.to_string()))?)?;
+                    list.append(self.below(&i.to_string(), *item)?)?;
                 }
-                list.into_any()
+                tagged(node, list.into_any(), "TaggedList")?
             }
             Value::Map(pairs) => {
                 let dict = PyDict::new(py);
                 for (key, value) in pairs {
-                    let name = below(&path, &tree.name(*key));
-                    dict.set_item(self.make(*key, String::new())?, self.make(*value, name)?)?;
+                    dict.set_item(self.make(*key)?, self.below(&tree.name(*key), *value)?)?;
                 }
-                dict.into_any()
+                tagged(node, dict.into_any(), "TaggedDict")?
             }
         })
+    }
+}
+
+/// The same with the tag of the node, if it has one, as an object of this class.
+fn tagged<'py>(node: &Node, value: Bound<'py, PyAny>, class: &str) -> PyResult<Bound<'py, PyAny>> {
+    match &node.tag {
+        Some(tag) => types(value.py())?.getattr(class)?.call1((value, &**tag)),
+        None => Ok(value),
     }
 }
 
@@ -115,18 +142,19 @@ pub fn arrays<'py>(py: Python<'py>, file: &Arc<Inner>) -> PyResult<Bound<'py, Py
     let dict = PyDict::new(py);
     // What the file refers to from several places counts only once.
     let mut seen = vec![false; tree.len()];
-    let mut left = vec![(tree.root(), String::new())];
-    while let Some((id, path)) = left.pop() {
+    let mut left = vec![(tree.root(), vec![])];
+    while let Some((id, names)) = left.pop() {
         if std::mem::replace(&mut seen[id], true) {
             continue;
         }
         if is_array(tree, id) {
-            if let Ok(dataset) = Dataset::new(file, path.clone(), vec![]) {
-                dict.set_item(path, Bound::new(py, dataset)?)?;
+            if let Ok(dataset) = Dataset::new(file, names, &[]) {
+                dict.set_item(dataset.path(), Bound::new(py, dataset)?)?;
             }
             continue;
         }
-        left.extend(children(tree, id).into_iter().rev().map(|(name, child)| (child, below(&path, &name))));
+        let below = |name: String| names.iter().cloned().chain([name]).collect::<Vec<_>>();
+        left.extend(children(tree, id).into_iter().rev().map(|(name, child)| (child, below(name))));
     }
     Ok(dict)
 }
@@ -155,7 +183,7 @@ pub fn texts<'py>(py: Python<'py>, array: &Array, kind: Kind, library: Library) 
     nested(py, shape, &mut texts.iter())
 }
 
-fn text(bytes: &[u8], kind: Kind) -> Result<String, Error> {
+pub fn text(bytes: &[u8], kind: Kind) -> Result<String, Error> {
     let wrong = || Error::File("the file is damaged: an array has a text with characters that do not exist".into());
     // Zeros fill up what is left behind a text.
     let text: String = match kind {

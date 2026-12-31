@@ -1,17 +1,20 @@
 //! Reads parts of arrays.
 
 use std::cell::RefCell;
+use std::io::Read;
 use std::ops::Range;
 use std::sync::Arc;
 
 use bolide_base::recent::Recent;
-use bolide_base::{Array, DType, Error, Result, pool, stores};
+use bolide_base::{Array, DType, Error, File, Result, pool, stores};
 use bolide_codecs::{Buffer, Decoder, lz4};
 use bolide_gather::{Block, Encoding, Gather, Goal, Origin, each_part, swap};
+use lz4_flex::frame::FrameDecoder;
 use md5::{Digest, Md5};
 
-use crate::array::{Description, Place, Type, inline_bytes, room};
-use crate::blocks::{Codec, Layout, Piece};
+use crate::array::{Description, Kind, Place, Type, room};
+use crate::blocks::{Codec, Layout, Piece, Pieces};
+use crate::file::Outside;
 
 /// A thread reads about so many bytes at a time.
 const PART: usize = 1 << 20;
@@ -23,6 +26,10 @@ pub struct Open {
     pub origin: Arc<dyn Origin>,
     pub layout: Arc<Layout>,
     pub unpacked: Arc<Unpacked>,
+    /// The files that this one names.
+    pub outside: Arc<Outside>,
+    /// The file itself, if it is on a disk.
+    pub disk: Option<Arc<File>>,
 }
 
 /// Pieces that were unpacked, by the numbers of their block and of the piece.
@@ -37,6 +44,7 @@ pub struct Axis {
 }
 
 /// What somebody wants of one array: boxes of the same shape, one behind the other in memory.
+#[derive(Clone)]
 pub struct Wanted<'a> {
     pub of: &'a Description,
     pub boxes: Vec<Vec<Axis>>,
@@ -248,23 +256,42 @@ pub fn read(open: &Open, wanted: &[Wanted]) -> Result<Vec<Array>> {
         };
         arrays.push(room(kind, &one.shape)?);
     }
+    // Where the block of each is. An array in the tree has none.
+    let mut others: Vec<Option<Arc<Open>>> = vec![];
+    for one in wanted {
+        others.push(match &one.of.place {
+            Place::Outside(name) => {
+                let other = open.outside.open(name)?;
+                let Some(block) = other.layout.blocks.first() else {
+                    return Err(Error::File(format!("the file is damaged: {name} should have a block, and has none")));
+                };
+                one.of.check(block.size)?;
+                Some(other)
+            }
+            _ => None,
+        });
+    }
+    let block_of = |i: usize| match (&wanted[i].of.place, &others[i]) {
+        (Place::Block(number), _) => Some((open, *number)),
+        (_, Some(other)) => Some((&**other, 0)),
+        _ => None,
+    };
     let mut takes = vec![];
-    for (one, array) in wanted.iter().zip(&mut arrays) {
+    for (i, (one, array)) in wanted.iter().zip(&mut arrays).enumerate() {
         let out = array.bytes_mut();
         if out.is_empty() {
             continue;
         }
         let runs: Vec<Runs> = one.boxes.iter().filter_map(|wanted| Runs::of(one.of, wanted)).collect();
-        let number = match one.of.place {
-            Place::Block(number) => number,
-            Place::Inline(data) => {
-                let bytes = inline_bytes(&open.layout.tree, data, &one.of.of, &one.of.shape)?;
+        let Some((open, number)) = block_of(i) else {
+            if let Place::Inline(inline) = &one.of.place {
+                let bytes = inline.bytes(&open.layout.tree)?;
                 let lens = runs.iter().map(Runs::len);
                 for (runs, out) in runs.iter().zip(cut(out, lens)) {
                     runs.copy(&bytes, 0, out, 0);
                 }
-                continue;
             }
+            continue;
         };
         if open.layout.blocks[number].codec()? == Codec::Plain {
             read_plain(open, number, one.of, runs, out)?;
@@ -274,17 +301,18 @@ pub fn read(open: &Open, wanted: &[Wanted]) -> Result<Vec<Array>> {
         let lens = runs.iter().map(Runs::len);
         for (runs, out) in runs.iter().zip(cut(out, lens)) {
             if runs.is_in_order() {
-                take(number, &pieces, runs, out, &mut takes);
+                take(open, number, &pieces, runs, out, &mut takes);
             } else {
                 read_mixed(open, number, &pieces, runs, out)?;
             }
         }
     }
-    read_packed(open, takes)?;
-    for (one, array) in wanted.iter().zip(&mut arrays) {
-        let is_plain = match one.of.place {
-            Place::Block(number) => open.layout.blocks[number].codec()? == Codec::Plain,
-            Place::Inline(_) => true,
+    read_packed(takes)?;
+    for (i, (one, array)) in wanted.iter().zip(&mut arrays).enumerate() {
+        // Plain blocks have been turned already, and arrays in the tree never have to be.
+        let is_plain = match block_of(i) {
+            Some((open, number)) => open.layout.blocks[number].codec()? == Codec::Plain,
+            None => true,
         };
         if let (false, Some(word)) = (is_plain, swapped(one.of)) {
             let parts = array.bytes_mut().chunks_mut(PART).collect();
@@ -353,9 +381,10 @@ fn gather(origin: &Arc<dyn Origin>, at: u64, runs: &Runs, swapped: Option<usize>
 
 /// Runs that need something from a piece, and the memory for that.
 struct Take<'a> {
+    open: &'a Open,
     block: usize,
+    pieces: Arc<Pieces>,
     number: usize,
-    piece: Piece,
     runs: Runs,
     out: &'a mut [u8],
     /// The bytes of the runs in memory that are from pieces before.
@@ -363,36 +392,58 @@ struct Take<'a> {
 }
 
 /// Find the pieces that have something of the runs.
-fn take<'a>(block: usize, pieces: &[Piece], runs: &Runs, mut out: &'a mut [u8], takes: &mut Vec<Take<'a>>) {
+fn take<'a>(
+    open: &'a Open,
+    block: usize,
+    pieces: &Arc<Pieces>,
+    runs: &Runs,
+    mut out: &'a mut [u8],
+    takes: &mut Vec<Take<'a>>,
+) {
+    let list = &pieces.list;
     let Range { start, end } = runs.extent();
     let mut skipped = 0;
-    let first = pieces.partition_point(|piece| ((piece.first + piece.size) as i64) <= start);
-    for (number, &piece) in pieces.iter().enumerate().skip(first) {
+    let first = list.partition_point(|piece| ((piece.first + piece.size) as i64) <= start);
+    for (number, &piece) in list.iter().enumerate().skip(first) {
         if piece.first as i64 >= end {
             break;
         }
         let until = runs.before((piece.first + piece.size) as i64);
         let part = out.split_off_mut(..until - skipped).expect("the pieces have all bytes");
         if !part.is_empty() {
-            takes.push(Take { block, number, piece, runs: runs.clone(), out: part, skipped });
+            takes.push(Take { open, block, pieces: pieces.clone(), number, runs: runs.clone(), out: part, skipped });
         }
         skipped = until;
     }
 }
 
-fn read_packed(open: &Open, mut takes: Vec<Take>) -> Result<()> {
-    takes.sort_by_key(|take| (open.layout.blocks[take.block].at, take.number));
+impl Take<'_> {
+    fn piece(&self) -> Piece {
+        self.pieces.list[self.number]
+    }
+
+    /// Which piece of which file this is.
+    fn place(&self) -> (*const Open, u64, usize) {
+        (std::ptr::from_ref(self.open), self.open.layout.blocks[self.block].at, self.number)
+    }
+}
+
+fn read_packed(mut takes: Vec<Take>) -> Result<()> {
+    takes.sort_by_key(Take::place);
     let mut jobs: Vec<Vec<Take>> = vec![];
     for take in takes {
         match jobs.last_mut() {
-            Some(job) if (job[0].block, job[0].number) == (take.block, take.number) => job.push(take),
+            Some(job) if job[0].place() == take.place() => job.push(take),
             _ => jobs.push(vec![take]),
         }
     }
-    let ranges: Vec<_> = jobs.iter().map(|job| job[0].piece.at..job[0].piece.at + job[0].piece.used).collect();
-    let bytes = ranges.iter().map(|range| range.end - range.start).sum::<u64>() / ranges.len().max(1) as u64;
-    let ask = |i: usize| open.origin.prepare(ranges[i].clone());
-    each_part(jobs, bytes as usize, pool::available(), ask, |job| unpack_for(open, job))
+    let ranges: Vec<_> = jobs.iter().map(|job| (job[0].open, job[0].piece())).collect();
+    let bytes = ranges.iter().map(|(_, piece)| piece.used).sum::<u64>() / ranges.len().max(1) as u64;
+    let ask = |i: usize| {
+        let (open, piece): (&Open, Piece) = ranges[i];
+        open.origin.prepare(piece.at..piece.at + piece.used);
+    };
+    each_part(jobs, bytes as usize, pool::available(), ask, unpack_for)
 }
 
 thread_local! {
@@ -401,8 +452,9 @@ thread_local! {
 }
 
 /// Unpack a piece for all who want something of it.
-fn unpack_for(open: &Open, mut job: Vec<Take>) -> Result<()> {
-    let (block, number, piece) = (job[0].block, job[0].number, job[0].piece);
+fn unpack_for(mut job: Vec<Take>) -> Result<()> {
+    let (open, block, number, piece) = (job[0].open, job[0].block, job[0].number, job[0].piece());
+    let head = job[0].pieces.head;
     let codec = open.layout.blocks[block].codec()?;
     let size = piece.size as usize;
     let key = (block as u32, number as u32);
@@ -425,20 +477,20 @@ fn unpack_for(open: &Open, mut job: Vec<Take>) -> Result<()> {
         // Somebody wants all of it.
         if let Some(i) = job.iter().position(|take| take.out.len() == size) {
             let whole = job.swap_remove(i);
-            unpack(decoder, codec, packed, whole.out)?;
+            unpack(decoder, codec, head.as_ref(), packed, whole.out)?;
             give(whole.out, piece, &mut job);
             return Ok(());
         }
-        // A piece of LZ4 takes less than a millisecond, and most are needed once. The others take much longer.
-        if codec != Codec::Lz4 || open.unpacked.was_seen(key) {
+        // Most pieces of a block that has many are needed once. The others take much longer.
+        if !codec.is_in_pieces() || open.unpacked.was_seen(key) {
             let mut bytes = Array::new(DType::UInt8, &[size])?;
-            unpack(decoder, codec, packed, bytes.bytes_mut())?;
+            unpack(decoder, codec, head.as_ref(), packed, bytes.bytes_mut())?;
             give(bytes.bytes(), piece, &mut job);
             open.unpacked.keep(key, Arc::new(bytes), size, true);
             return Ok(());
         }
         let bytes = buffer.sized(size)?;
-        unpack(decoder, codec, packed, bytes)?;
+        unpack(decoder, codec, head.as_ref(), packed, bytes)?;
         give(bytes, piece, &mut job);
         Ok(())
     })
@@ -450,12 +502,19 @@ fn give(bytes: &[u8], piece: Piece, job: &mut [Take]) {
     }
 }
 
-fn unpack(decoder: &mut Decoder, codec: Codec, packed: &[u8], out: &mut [u8]) -> Result<()> {
+/// `head` is that of a chunk of Blosc, if this is one of its blocks.
+fn unpack(decoder: &mut Decoder, codec: Codec, head: Option<&[u8; 16]>, packed: &[u8], out: &mut [u8]) -> Result<()> {
     let len = match codec {
         Codec::Plain => return Err(Error::Argument("this block is not packed".into())),
         Codec::Zlib => decoder.zlib(packed, out)?,
         Codec::Bzip2 => decoder.bzip2(packed, out)?,
         Codec::Lz4 => lz4(packed, out)?,
+        Codec::Lz4Frame => lz4_frame(packed, out)?,
+        Codec::Zstd => decoder.zstd(packed, out)?,
+        Codec::Blosc => match head {
+            Some(head) => decoder.blosc_block(head, packed, out).map(|()| out.len())?,
+            None => decoder.blosc(packed, out)?,
+        },
     };
     if len != out.len() {
         return Err(Error::File("the file is damaged: a block has fewer bytes than it says".into()));
@@ -463,16 +522,34 @@ fn unpack(decoder: &mut Decoder, codec: Codec, packed: &[u8], out: &mut [u8]) ->
     Ok(())
 }
 
+/// A frame of LZ4, whose blocks can need the bytes of those before them.
+fn lz4_frame(packed: &[u8], out: &mut [u8]) -> Result<usize> {
+    let mut frame = FrameDecoder::new(packed);
+    let mut len = 0;
+    loop {
+        match frame.read(&mut out[len..]) {
+            Ok(0) => break,
+            Ok(count) => len += count,
+            Err(error) => return Err(Error::File(format!("the file is damaged: LZ4 says {error}"))),
+        }
+    }
+    // An end without the last bytes of the frame looks the same from here if there is no room left.
+    if len == out.len() && !matches!(frame.read(&mut [0]), Ok(0)) {
+        return Err(Error::File("the file is damaged: a block has more bytes than it says".into()));
+    }
+    Ok(len)
+}
+
 /// Runs whose bytes are in another order in the block, such as those of an array that has its columns one after the
 /// other. All of their pieces are unpacked first.
-fn read_mixed(open: &Open, number: usize, pieces: &[Piece], runs: &Runs, out: &mut [u8]) -> Result<()> {
+fn read_mixed(open: &Open, number: usize, pieces: &Arc<Pieces>, runs: &Runs, out: &mut [u8]) -> Result<()> {
     let extent = runs.extent();
     let len = (extent.end - extent.start) as usize;
     let mut bytes = Array::new(DType::UInt8, &[len])?;
     let mut takes = vec![];
     let all = Runs { first: extent.start, axes: vec![], run: len, size: 1 };
-    take(number, pieces, &all, bytes.bytes_mut(), &mut takes);
-    read_packed(open, takes)?;
+    take(open, number, pieces, &all, bytes.bytes_mut(), &mut takes);
+    read_packed(takes)?;
     let mut parts = vec![];
     runs.clone().split(&mut parts);
     let lens = parts.iter().map(Runs::len);
@@ -481,6 +558,26 @@ fn read_mixed(open: &Open, number: usize, pieces: &[Piece], runs: &Runs, out: &m
         part.copy(bytes.bytes(), extent.start as u64, out, 0);
         Ok(())
     })
+}
+
+/// The bytes of all elements of an array, which can be records, as they are in the file, but without gaps.
+pub fn read_bytes(open: &Open, of: &Description) -> Result<Array> {
+    let mut bytes = Description { of: Type::One { kind: Kind::Number(DType::UInt8), is_big: false }, ..of.clone() };
+    bytes.shape.push(of.of.size() as u64);
+    bytes.strides.push(1);
+    let shape: Vec<usize> = bytes.shape.iter().map(|len| *len as usize).collect();
+    let all = shape.iter().map(|count| Axis { start: 0, count: *count, step: 1 }).collect();
+    let mut arrays = read(open, &[Wanted { of: &bytes, boxes: vec![all], shape }])?;
+    arrays.pop().ok_or_else(|| Error::Internal("nothing was read".into()))
+}
+
+/// All bytes of a block, unpacked.
+pub fn read_block(open: &Open, number: usize) -> Result<Array> {
+    let size = open.layout.blocks[number].size;
+    let of = Type::One { kind: Kind::Ascii(1), is_big: false };
+    let place = Place::Block(number);
+    let (shape, strides) = (vec![size], vec![1]);
+    read_bytes(open, &Description { place, of, shape, offset: 0, strides, mask: None, fields: vec![], outer: 1 })
 }
 
 /// Compare the bytes of every block with its checksum. Returns the numbers of those that have changed since somebody
