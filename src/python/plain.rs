@@ -80,19 +80,24 @@ impl<'py> Maker<'_, 'py> {
                 None => tagged(node, PyString::new(py, text).into_any(), "TaggedStr")?,
             },
             Value::Time(text) => time(py, text)?.unwrap_or_else(|| PyString::new(py, text).into_any()),
+            // These are there before what is in them, because that can lead back to them.
             Value::List(items) => {
-                let list = PyList::empty(py);
+                let made = tagged(node, PyList::empty(py).into_any(), "TaggedList")?;
+                self.made.insert(id, made.clone());
+                let list = made.cast::<PyList>()?;
                 for (i, item) in items.iter().enumerate() {
                     list.append(self.below(&i.to_string(), *item)?)?;
                 }
-                tagged(node, list.into_any(), "TaggedList")?
+                made
             }
             Value::Map(pairs) => {
-                let dict = PyDict::new(py);
+                let made = tagged(node, PyDict::new(py).into_any(), "TaggedDict")?;
+                self.made.insert(id, made.clone());
+                let dict = made.cast::<PyDict>()?;
                 for (key, value) in pairs {
                     dict.set_item(self.make(*key)?, self.below(&tree.name(*key), *value)?)?;
                 }
-                tagged(node, dict.into_any(), "TaggedDict")?
+                made
             }
         })
     }
@@ -139,25 +144,61 @@ fn time<'py>(py: Python<'py>, text: &str) -> PyResult<Option<Bound<'py, PyAny>>>
 /// All arrays that can be read, by their paths. One that the tree names in several places has all of these paths.
 pub fn arrays<'py>(py: Python<'py>, file: &Arc<Inner>) -> PyResult<Bound<'py, PyDict>> {
     let tree = &file.layout.tree;
+    // A small file can have lists within each other several times, and so many paths that nobody could list them. Then
+    // whatever is in such a list has only one.
+    let most = tree.len() + (1 << 16);
+    let all = Walk::new(tree, false, most).arrays(tree);
+    let paths = all.or_else(|| Walk::new(tree, true, usize::MAX).arrays(tree)).unwrap_or_default();
     let dict = PyDict::new(py);
-    // Everything else that the file names in several places counts only once, because a small file can have such things
-    // within each other, and so many paths that nobody could list them.
-    let mut seen = vec![false; tree.len()];
-    let mut left = vec![(tree.root(), vec![])];
-    while let Some((id, names)) = left.pop() {
-        if is_array(tree, id) {
-            if let Ok(dataset) = Dataset::new(file, names, &[]) {
-                dict.set_item(dataset.path(), Bound::new(py, dataset)?)?;
-            }
-            continue;
+    for names in paths {
+        if let Ok(dataset) = Dataset::new(file, names, &[]) {
+            dict.set_item(dataset.path(), Bound::new(py, dataset)?)?;
         }
-        if std::mem::replace(&mut seen[id], true) {
-            continue;
-        }
-        let below = |name: String| names.iter().cloned().chain([name]).collect::<Vec<_>>();
-        left.extend(children(tree, id).into_iter().rev().map(|(name, child)| (child, below(name))));
     }
     Ok(dict)
+}
+
+/// A way through all of a tree.
+struct Walk {
+    /// The names from the root to where it is.
+    names: Vec<String>,
+    /// The lists and maps that it does not go into, because it is in them.
+    is_closed: Vec<bool>,
+    /// Whether they stay closed.
+    is_once: bool,
+    /// How many steps it can still make.
+    left: usize,
+    found: Vec<Vec<String>>,
+}
+
+impl Walk {
+    fn new(tree: &Tree, is_once: bool, left: usize) -> Walk {
+        Walk { names: vec![], is_closed: vec![false; tree.len()], is_once, left, found: vec![] }
+    }
+
+    /// Where arrays are, or None if it would be too long.
+    fn arrays(mut self, tree: &Tree) -> Option<Vec<Vec<String>>> {
+        self.go(tree, tree.root())?;
+        Some(self.found)
+    }
+
+    fn go(&mut self, tree: &Tree, id: Id) -> Option<()> {
+        self.left = self.left.checked_sub(1)?;
+        if is_array(tree, id) {
+            self.found.push(self.names.clone());
+            return Some(());
+        }
+        if std::mem::replace(&mut self.is_closed[id], true) {
+            return Some(());
+        }
+        for (name, child) in children(tree, id) {
+            self.names.push(name);
+            self.go(tree, child)?;
+            self.names.pop();
+        }
+        self.is_closed[id] = self.is_once;
+        Some(())
+    }
 }
 
 fn children(tree: &Tree, id: Id) -> Vec<(String, Id)> {

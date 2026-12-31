@@ -5,6 +5,7 @@ use std::sync::Arc;
 use bolide_base::{Array, DType, Error, Result};
 
 use crate::blocks::Layout;
+use crate::fits::{Data, Hdus, PREFIX};
 use crate::inline::{self, Inline};
 use crate::tree::{Id, Tree, Value};
 
@@ -37,12 +38,26 @@ impl Kind {
     }
 }
 
+/// How the bytes of a file stand for an element. Only [`crate::fits`] has any but the usual form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Form {
+    /// They are the number or the text itself.
+    Usual,
+    /// Half of the range of such numbers is missing, so their highest bit is the other way round.
+    Shifted,
+    /// The letter T stands for true.
+    Letter,
+    /// Texts are filled up with spaces.
+    Spaces,
+}
+
 /// What the elements of an array are.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
     One {
         kind: Kind,
         is_big: bool,
+        form: Form,
     },
     /// Records with named fields.
     Record {
@@ -62,10 +77,23 @@ pub struct Field {
 }
 
 impl Type {
+    /// A type whose elements have the usual form.
+    pub fn one(kind: Kind, is_big: bool) -> Type {
+        Type::One { kind, is_big, form: Form::Usual }
+    }
+
     pub fn size(&self) -> usize {
         match self {
             Type::One { kind, .. } => kind.size(),
             Type::Record { size, .. } => *size,
+        }
+    }
+
+    /// Whether an ASDF file can have the bytes as they are.
+    pub fn is_usual(&self) -> bool {
+        match self {
+            Type::One { form, .. } => *form == Form::Usual,
+            Type::Record { fields, .. } => fields.iter().all(|field| field.of.is_usual()),
         }
     }
 }
@@ -73,6 +101,7 @@ impl Type {
 /// Where the elements are.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Place {
+    /// In a file of FITS, those behind [`Layout::own`] are the data of its HDUs.
     Block(usize),
     /// The first block of another file, by the name that this one has for it. Whether the array is within that block is
     /// known only once somebody reads it, so that a tree does not open all files that it names.
@@ -99,6 +128,10 @@ pub struct Description {
     pub outer: usize,
 }
 
+/// NumPy has no more axes either.
+pub(crate) const MOST_AXES: usize = 64;
+const MOST_FIELDS: usize = 1 << 16;
+
 fn damaged<T>(what: impl std::fmt::Display) -> Result<T> {
     Err(Error::File(format!("the file is damaged: {what}")))
 }
@@ -119,8 +152,14 @@ fn is_big(tree: &Tree, id: Id, otherwise: bool) -> Result<bool> {
 }
 
 /// `is_big` is the order that counts if a field has none of its own.
-pub(crate) fn type_of(tree: &Tree, id: Id, is_big_outside: bool) -> Result<Type> {
-    let one = |kind| Ok(Type::One { kind, is_big: is_big_outside });
+pub(crate) fn type_of(tree: &Tree, id: Id, is_big: bool) -> Result<Type> {
+    type_in(tree, id, is_big, 0, &mut MOST_FIELDS.clone())
+}
+
+/// A type in so many others. With references, a small file could have one that is in itself, or one with more fields
+/// than fit in the memory, so there can be only so many more.
+fn type_in(tree: &Tree, id: Id, is_big_outside: bool, depth: usize, left: &mut usize) -> Result<Type> {
+    let one = |kind| Ok(Type::one(kind, is_big_outside));
     if let Some(name) = tree.text(id) {
         let dtype = match name {
             "bool8" => DType::Bool,
@@ -142,6 +181,10 @@ pub(crate) fn type_of(tree: &Tree, id: Id, is_big_outside: bool) -> Result<Type>
         };
         return one(if name == "ascii" { Kind::Ascii(len) } else { Kind::Ucs4(len) });
     }
+    match left.checked_sub(items.len()) {
+        Some(rest) if depth < MOST_AXES => *left = rest,
+        _ => return damaged("an array has too many fields"),
+    }
     let mut fields: Vec<Field> = Vec::with_capacity(items.len());
     let mut size = 0usize;
     for (i, &item) in items.iter().enumerate() {
@@ -149,9 +192,9 @@ pub(crate) fn type_of(tree: &Tree, id: Id, is_big_outside: bool) -> Result<Type>
             Some(of) => {
                 let shape = tree.get(item, "shape").map_or(Ok(vec![]), |id| shape_of(tree, id))?;
                 let name = tree.get(item, "name").and_then(|id| tree.text(id)).map(str::to_owned);
-                (type_of(tree, of, is_big(tree, item, is_big_outside)?)?, shape, name)
+                (type_in(tree, of, is_big(tree, item, is_big_outside)?, depth + 1, left)?, shape, name)
             }
-            None => (type_of(tree, item, is_big_outside)?, vec![], None),
+            None => (type_in(tree, item, is_big_outside, depth + 1, left)?, vec![], None),
         };
         let count = product(&shape).and_then(|count| usize::try_from(count).ok());
         let Some(end) = count.and_then(|n| n.checked_mul(of.size())).and_then(|n| size.checked_add(n)) else {
@@ -178,7 +221,7 @@ pub(crate) fn shape_of(tree: &Tree, id: Id) -> Result<Vec<u64>> {
         lens.collect::<Option<Vec<_>>>()
     });
     match lens {
-        Some(lens) if lens.len() <= 64 => Ok(lens),
+        Some(lens) if lens.len() <= MOST_AXES => Ok(lens),
         _ => damaged("an array has an impossible shape"),
     }
 }
@@ -200,6 +243,9 @@ impl Description {
         if tree.get(id, "data").is_some() {
             return damaged("an array has both a block and numbers");
         }
+        if let (Some(hdus), Some(name)) = (&layout.hdus, tree.text(source).and_then(|name| name.strip_prefix(PREFIX))) {
+            return in_hdu(layout, hdus, name, mask_of(tree, id));
+        }
         let number = match (tree.int(source), tree.text(source)) {
             (Some(number), _) => Ok(number),
             // An empty name, maybe with a place in it, is this file.
@@ -211,7 +257,7 @@ impl Description {
             Err(name) => (Place::Outside(name), None),
             Ok(number) => {
                 // -1 is the last one.
-                let count = layout.blocks.len();
+                let count = layout.own;
                 let number = if number < 0 { number + count as i64 } else { number };
                 let Some(number) = usize::try_from(number).ok().filter(|number| *number < count) else {
                     return damaged(format!("an array is in block {number}, and there are {count}"));
@@ -323,6 +369,20 @@ impl Description {
         made.fields.push(field.name.clone());
         Ok(made)
     }
+}
+
+/// The array in an HDU of the FITS file. What the header there says counts, and the tree only repeats it.
+fn in_hdu(layout: &Layout, hdus: &Hdus, source: &str, mask: Option<Id>) -> Result<Description> {
+    let number = hdus.find(source)?;
+    let hdu = &hdus.list[number];
+    let Data { of, shape } = hdu.array.clone().map_err(|trouble| {
+        Error::Unsupported(format!("torchasdf cannot read the HDU {source}, because {trouble}. torchfits may do so"))
+    })?;
+    let Some(strides) = dense(&shape, of.size() as u64) else { return damaged("an array is too large") };
+    let (place, outer) = (Place::Block(layout.own + number), shape.len());
+    let made = Description { place, of, shape, offset: 0, strides, mask, fields: vec![], outer };
+    made.check(hdu.data.end - hdu.data.start)?;
+    Ok(made)
 }
 
 /// What an array says about elements without a value.

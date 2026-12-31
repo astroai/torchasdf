@@ -11,7 +11,7 @@ use bolide_codecs::{Buffer, Decoder, lz4, lz4_frames};
 use bolide_gather::{Block, Encoding, Gather, Goal, Origin, each_part, swap};
 use md5::{Digest, Md5};
 
-use crate::array::{Description, Kind, Place, Type, room};
+use crate::array::{Description, Field, Form, Kind, Place, Type, room};
 use crate::blocks::{Codec, Layout, Piece, Pieces};
 use crate::file::Outside;
 
@@ -82,6 +82,12 @@ impl Runs {
         self.axes.iter().fold(self.run, |all, axis| all * axis.0)
     }
 
+    /// How long it takes to copy them, as so many bytes that follow each other.
+    fn cost(&self) -> usize {
+        let len = self.len();
+        len / self.run * RUN + len
+    }
+
     /// The first byte, and the one behind the last.
     fn extent(&self) -> Range<i64> {
         let (mut low, mut high) = (self.first, self.first + self.run as i64);
@@ -121,8 +127,7 @@ impl Runs {
 
     /// Smaller ones in the same order, for the threads.
     fn split(self, parts: &mut Vec<Runs>) {
-        let len = self.len();
-        if len / self.run * RUN + len <= PART {
+        if self.cost() <= PART {
             return parts.push(self);
         }
         let (mut first, mut second) = (self.clone(), self);
@@ -253,7 +258,7 @@ pub fn read(open: &Open, wanted: &[Wanted]) -> Result<Vec<Array>> {
         others.push(match &one.of.place {
             Place::Outside(name) => {
                 let other = open.outside.open(name)?;
-                let Some(block) = other.layout.blocks.first() else {
+                let Some(block) = other.layout.first() else {
                     return Err(Error::File(format!("the file is damaged: {name} should have a block, and has none")));
                 };
                 one.of.check(block.size)?;
@@ -319,7 +324,7 @@ pub fn read(open: &Open, wanted: &[Wanted]) -> Result<Vec<Array>> {
 /// The size of words whose bytes this machine has in the other order.
 fn swapped(array: &Description) -> Option<usize> {
     match array.of {
-        Type::One { kind, is_big } if kind.word() > 1 && is_big != cfg!(target_endian = "big") => Some(kind.word()),
+        Type::One { kind, is_big, .. } if kind.word() > 1 && is_big != cfg!(target_endian = "big") => Some(kind.word()),
         _ => None,
     }
 }
@@ -330,42 +335,91 @@ fn read_plain(open: &Open, number: usize, array: &Description, runs: Vec<Runs>, 
     let word = swapped(array);
     let mut parts = vec![];
     runs.into_iter().for_each(|runs| runs.split(&mut parts));
+    let form = match array.of {
+        Type::One { kind, form, .. } if form != Form::Usual => Some((kind, form)),
+        _ => None,
+    };
     // Whether the numbers should go past the caches of the processor, which are too small for a long array.
-    let is_past = stores::pays(out);
-    let lens = parts.iter().map(Runs::len);
-    let jobs = parts.iter().zip(cut(out, lens)).collect();
-    let ask = |i: usize| _ = gather(&open.origin, at, &parts[i], word, Goal::Ask);
-    each_part(jobs, PART, pool::available(), ask, |(part, out)| {
+    let is_past = form.is_none() && stores::pays(out);
+    // Many small ones are read together, because each question whether the system has something in memory takes time.
+    let mut cost = 0;
+    let groups: Vec<&[Runs]> = parts
+        .chunk_by(|part, next| {
+            cost += part.cost();
+            let fits = cost + next.cost() <= PART;
+            cost = if fits { cost } else { 0 };
+            fits
+        })
+        .collect();
+    let lens = groups.iter().map(|group| group.iter().map(Runs::len).sum());
+    let jobs = groups.iter().zip(cut(out, lens)).collect();
+    let ask = |i: usize| _ = gather(&open.origin, at, groups[i], word, Goal::Ask);
+    each_part(jobs, PART, pool::available(), ask, |(group, out)| {
         let goal = if is_past { Goal::Past(out) } else { Goal::Read(out) };
-        gather(&open.origin, at, part, word, goal)
+        gather(&open.origin, at, group, word, goal)?;
+        if let Some((kind, form)) = form {
+            make_usual(out, kind, form, cfg!(target_endian = "big"));
+        }
+        Ok(())
     })
 }
 
-/// Read runs, or ask for them.
-fn gather(origin: &Arc<dyn Origin>, at: u64, runs: &Runs, swapped: Option<usize>, goal: Goal) -> Result<()> {
+/// Give elements the usual form. `is_big` says whether their highest bytes come first.
+fn make_usual(bytes: &mut [u8], kind: Kind, form: Form, is_big: bool) {
+    macro_rules! flip {
+        ($type:ty) => {{
+            let highest = 1 << (<$type>::BITS - 1);
+            let highest = if is_big { <$type>::to_be(highest) } else { <$type>::to_le(highest) };
+            for word in bytes.as_chunks_mut().0 {
+                *word = (<$type>::from_ne_bytes(*word) ^ highest).to_ne_bytes();
+            }
+        }};
+    }
+    match (form, kind.word()) {
+        (Form::Usual, _) => {}
+        (Form::Shifted, 1) => flip!(u8),
+        (Form::Shifted, 2) => flip!(u16),
+        (Form::Shifted, 4) => flip!(u32),
+        (Form::Shifted, _) => flip!(u64),
+        (Form::Letter, _) => bytes.iter_mut().for_each(|byte| *byte = u8::from(*byte == b'T')),
+        (Form::Spaces, _) => {
+            for text in bytes.chunks_mut(kind.size().max(1)) {
+                let is_nothing = |byte: &&mut u8| matches!(**byte, b' ' | 0);
+                text.iter_mut().rev().take_while(is_nothing).for_each(|byte| *byte = 0);
+            }
+        }
+    }
+}
+
+/// Read the runs of one array, or ask for them.
+fn gather(origin: &Arc<dyn Origin>, at: u64, group: &[Runs], swapped: Option<usize>, goal: Goal) -> Result<()> {
+    let Some(size) = group.first().map(|runs| runs.size as i64) else { return Ok(()) };
     // Places are counted in numbers if they can be, because that is quicker than in bytes.
-    let size = runs.size as i64;
-    let is_even = size <= 16 && runs.axes.iter().all(|axis| axis.1 % size == 0);
+    let is_even = size <= 16 && group.iter().flat_map(|runs| &runs.axes).all(|axis| axis.1 % size == 0);
     let unit = if is_even { size } else { 1 };
     let mut gather = Gather::new(origin, Encoding::Plain { size: unit as usize, swapped }, goal);
-    let run = runs.run / unit as usize;
-    // The blocks of a gather go forward. What goes backward becomes a block for each step.
-    let mut blocks = vec![(runs.first, 0)];
-    let mut len = run;
-    let mut repeats = vec![];
-    for &(count, stride) in runs.axes.iter().rev() {
-        if stride > 0 {
-            repeats.push((count, (stride / unit) as u64, len));
-        } else {
-            let steps = |(first, to)| (0..count).map(move |i| (first + i as i64 * stride, to + i * len));
-            blocks = blocks.into_iter().flat_map(steps).collect();
+    let mut start = 0;
+    for runs in group {
+        let run = runs.run / unit as usize;
+        // The blocks of a gather go forward. What goes backward becomes a block for each step.
+        let mut blocks = vec![(runs.first, start)];
+        let mut len = run;
+        let mut repeats = vec![];
+        for &(count, stride) in runs.axes.iter().rev() {
+            if stride > 0 {
+                repeats.push((count, (stride / unit) as u64, len));
+            } else {
+                let steps = |(first, to)| (0..count).map(move |i| (first + i as i64 * stride, to + i * len));
+                blocks = blocks.into_iter().flat_map(steps).collect();
+            }
+            len *= count;
         }
-        len *= count;
-    }
-    for (first, to) in blocks {
-        let mut block = Block::run(at + first as u64, 0, to, run);
-        repeats.iter().for_each(|&(count, from, to)| block.repeat(count, from, to));
-        gather.add(block)?;
+        for (first, to) in blocks {
+            let mut block = Block::run(at + first as u64, 0, to, run);
+            repeats.iter().for_each(|&(count, from, to)| block.repeat(count, from, to));
+            gather.add(block)?;
+        }
+        start += len;
     }
     gather.finish()
 }
@@ -535,7 +589,7 @@ fn read_mixed(open: &Open, number: usize, pieces: &Arc<Pieces>, runs: &Runs, out
 
 /// The bytes of all elements of an array, which can be records, as they are in the file, but without gaps.
 pub fn read_bytes(open: &Open, of: &Description) -> Result<Array> {
-    let mut bytes = Description { of: Type::One { kind: Kind::Number(DType::UInt8), is_big: false }, ..of.clone() };
+    let mut bytes = Description { of: Type::one(Kind::Number(DType::UInt8), false), ..of.clone() };
     bytes.shape.push(of.of.size() as u64);
     bytes.strides.push(1);
     let shape = bytes.shape.iter().map(|len| *len as usize).collect();
@@ -544,10 +598,40 @@ pub fn read_bytes(open: &Open, of: &Description) -> Result<Array> {
     arrays.pop().ok_or_else(|| Error::Internal("nothing was read".into()))
 }
 
+/// The same for a file of ASDF, which has only elements of the usual form, and what they are then.
+pub fn read_usual(open: &Open, of: &Description) -> Result<(Array, Type)> {
+    fn usual(of: &Type) -> Type {
+        match of {
+            Type::One { kind, is_big, .. } => Type::one(*kind, *is_big),
+            Type::Record { fields, size } => {
+                let fields = fields.iter().map(|field| Field { of: usual(&field.of), ..field.clone() });
+                Type::Record { fields: fields.collect(), size: *size }
+            }
+        }
+    }
+    fn change(bytes: &mut [u8], of: &Type) {
+        match of {
+            _ if of.is_usual() => {}
+            Type::One { kind, is_big, form } => make_usual(bytes, *kind, *form, *is_big),
+            Type::Record { fields, size } => {
+                for record in bytes.chunks_mut((*size).max(1)) {
+                    for Field { of, shape, at, .. } in fields {
+                        let count = shape.iter().product::<u64>() as usize;
+                        change(&mut record[*at..][..count * of.size()], of);
+                    }
+                }
+            }
+        }
+    }
+    let mut bytes = read_bytes(open, of)?;
+    change(bytes.bytes_mut(), &of.of);
+    Ok((bytes, usual(&of.of)))
+}
+
 /// All bytes of a block, unpacked.
 pub fn read_block(open: &Open, number: usize) -> Result<Array> {
     let size = open.layout.blocks[number].size;
-    let of = Type::One { kind: Kind::Ascii(1), is_big: false };
+    let of = Type::one(Kind::Ascii(1), false);
     let place = Place::Block(number);
     let (shape, strides) = (vec![size], vec![1]);
     read_bytes(open, &Description { place, of, shape, offset: 0, strides, mask: None, fields: vec![], outer: 1 })

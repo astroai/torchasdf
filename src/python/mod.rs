@@ -103,7 +103,7 @@ impl Dataset {
         match &self.about.place {
             Place::Block(number) => Ok(self.file.layout.blocks[*number].codec()?.name()),
             Place::Outside(name) => away(py, || {
-                self.file.file.with(|open| match open.outside.open(name)?.layout.blocks.first() {
+                self.file.file.with(|open| match open.outside.open(name)?.layout.first() {
                     Some(block) => Ok(block.codec()?.name()),
                     None => Ok(None),
                 })
@@ -419,6 +419,7 @@ impl std::hash::Hash for Kept {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.0.tree.hash(state);
         self.0.blocks.hash(state);
+        self.0.hdus.as_ref().map(|hdus| &hdus.list).hash(state);
     }
 }
 

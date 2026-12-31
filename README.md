@@ -1,8 +1,9 @@
 # torchasdf
 
 Arrays of [ASDF](https://asdf-standard.readthedocs.io) files straight into tensors of PyTorch and JAX. The images of the
-Roman Space Telescope are such files. A cutout unpacks only the pieces of the image that it touches. It also writes such
-files. torchasdf is written in Rust, and needs neither the library asdf nor NumPy.
+Roman Space Telescope are such files, and those of Webb are FITS files with ASDF in them. A cutout unpacks only the
+pieces of the image that it touches. It also writes ASDF files. torchasdf is written in Rust, and needs neither the
+library asdf nor NumPy.
 
 ```python
 import torchasdf
@@ -18,6 +19,9 @@ data.crops([[0, 0], [700, 90]], (256, 256))  # (2, 256, 256), for any number of 
 
 # An image with its errors and flags, in one go
 file.crops(["roman/data", "roman/err", "roman/dq"], starts, (256, 256))
+
+# A file of Webb is the same. The images and tables that its tree names are the HDUs of the FITS file
+torchasdf.open("jw01366021001_02101_00001-seg001_nis_cal.fits").crops(["data", "err", "dq"], starts, (32, 32))
 
 # On a GPU, with a number in the place of whatever has no value
 data.read((slice(0, 256), slice(0, 256)), device="cuda", fill=0)
@@ -53,7 +57,20 @@ Writing an image of that size with its errors and flags, 159 MB of made-up numbe
 | a copy of a file in LZ4 with one other word in its tree | 491 | 44 |
 | reading its image with 0 where the flags say so | 126 | 15 |
 
-From a server, the first cutout of the file of Roman, which has 207 MB, brings 9 MB, and the header 0.2 MB.
+Files of Webb on 4 threads of a 2.3 GHz Xeon, with stdatamodels 6.1 and Astropy 8.0. Astropy alone knows nothing of the
+tree. The first four lines are of a file of NIRSpec with images of 155 × 28 × 1272 pixels, and the last one is of a file
+with 464 images.
+
+| | stdatamodels | Astropy | torchasdf |
+| --- | ---: | ---: | ---: |
+| open | 224 | 0.6 | 3.3 |
+| the image | 254 | 6.3 | 6.0 |
+| the image, its errors and its flags | 244 | 21 | 12 |
+| 256 random cutouts of 16 × 16 × 16 | | 3.8 | 1.0 |
+| open a file with 464 images | 2400 | | 75 |
+
+From a server, the first cutout of the file of Roman, which has 207 MB, brings 9 MB, and the header 0.2 MB. A file of
+Webb with 464 images opens with 17 requests, and one with a few large images takes about two for each of them.
 
 A piece of LZ4 stays in memory once it was needed twice, and a block of zlib or bzip2, which has only one piece, at
 once. `torchasdf.keep_unpacked(bytes)` sets how much memory they can take, which is 256 MB otherwise. Nothing stays from
@@ -66,9 +83,15 @@ So the first reads of a new file are slower.
   other files, and arrays in the tree itself
 - Whole numbers, floats with 16, 32 and 64 bits, complex numbers, texts and records, in both orders of bytes, and with
   any strides. `file["table"]["column"]` is one field of records, and `file["table"][:10]` a dict with all of them.
+- ASDF within FITS, as Webb has it, with the images and tables of the FITS file that the tree names, such as
+  `fits:SCI,1`. For everything else that FITS has, such as compressed images, scaled numbers and files without ASDF in
+  them, there is [torchfits](https://github.com/astroai/torchfits), and the error says so.
 - The tree, with the same types of numbers, days and texts as in the library asdf: `file.tree`, or a part by its path.
   Something with a tag of its own, such as `!time/time-1.4.0`, is a `TaggedDict`, `TaggedList` or `TaggedStr`: what is in
-  the file, with its `tag`. `file.follow(path)` has what a reference to another file stands for.
+  the file, with its `tag`. `file.follow(path)` has what a reference to another file stands for. A tree can lead back to
+  itself, as those of Webb do where a transform is the inverse of its inverse.
+- `file.arrays()` has all arrays by their paths, also those with several. Only if a file has so many paths that nobody
+  could list them, each list and each map in the tree counts once.
 - `file.object(path)` is the object of Astropy, gwcs or roman_datamodels that belongs to a tag: a `Time`, a `Quantity`,
   a `WCS`, a whole image of Roman. The library asdf makes it, and needs the extension for it, such as asdf-astropy.
 
@@ -107,18 +130,21 @@ with schemas, as the library asdf does. A file of roman_datamodels can do that w
 
 ## What it does not do
 
-It says so in an error if a file is ASDF within FITS, as from Webb, or has arrays that repeat the same bytes (strides of
-0). There is no change of a file in its place, apart from rows for a stream.
+It does not write ASDF within FITS: a copy of a file of Webb is an ASDF file. Arrays that repeat the same bytes (strides
+of 0) are an error. There is no change of a file in its place, apart from rows for a stream.
 
 ## What you can rely on
 
-- Numbers never change silently. All 181 arrays of an image, a mosaic and a segmentation of Roman were compared bit by
-  bit with those of asdf, and the tests do so with files of all types, and with random ones that either has written.
+- Numbers never change silently. The arrays of real files were compared bit by bit: 181 of an image, a mosaic and a
+  segmentation of Roman and 1,500 of 198 reference files of Webb and Roman with those of asdf, and all of 58 files of
+  Webb, of 22 kinds, with those of stdatamodels. The tests do so with files of all types, and with random ones that
+  either library has written.
 - A damaged file gives an error, or the numbers that are in it. `file.check()` compares the blocks with their checksums.
 - One call reads one version of the file, also while another program writes to it. If the array has another shape or
   type since the file was opened, that is an error, and so is a copy from a file that has changed. Only Linux tells
   that a write over the bytes of a file is under way, so on macOS and Windows a read can have some of the old ones and
-  some of the new ones then. A new file in the place of the old one, as `write` makes it, is safe everywhere.
+  some of the new ones then. A new file in the place of the old one, as `write` makes it, is safe everywhere. Windows
+  can refuse that to other programs for a moment while somebody opens the old one, and they have to try again.
 - Files and datasets can go to other processes, so that they work in a `DataLoader` with workers.
 
 ## Install
@@ -138,4 +164,4 @@ adds the classes to another extension module. The memory of the tensors, files, 
     pip install maturin && maturin develop --release && pytest
     cargo clippy --all-targets --all-features -- -D warnings && cargo fmt --check
     ruff check . && ruff format --check .
-    python fuzz/seeds.py fuzz/corpus/file && cargo +nightly fuzz run file -- -max_len=20000 -rss_limit_mb=4000
+    python fuzz/seeds.py fuzz/corpus/file && cargo +nightly fuzz run file -- -max_len=24000 -rss_limit_mb=4000

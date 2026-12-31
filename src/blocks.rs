@@ -1,10 +1,13 @@
 //! Where the tree and the blocks of a file are.
 
+use std::ops::Range;
 use std::sync::Arc;
 
+use bolide_base::file::check;
 use bolide_base::lock::Lock;
 use bolide_base::{Error, Result, Source};
 
+use crate::fits::{Hdu, Hdus, is_fits};
 use crate::tree::Tree;
 
 pub(crate) const MAGIC: &[u8] = b"\xd3BLK";
@@ -14,7 +17,7 @@ pub(crate) const HEAD: usize = 4 + 2 + 48;
 /// So much of a file is read first. The trees of Roman images have 70 KB.
 pub const FIRST: u64 = 128 << 10;
 /// No tree is longer. A damaged file could have none, and gigabytes behind that.
-const LONGEST: u64 = 256 << 20;
+pub(crate) const LONGEST: u64 = 256 << 20;
 /// The library asdf reads no more blocks either.
 pub(crate) const MOST: usize = 1 << 16;
 
@@ -125,6 +128,10 @@ pub struct Pieces {
 pub struct Layout {
     pub tree: Tree,
     pub blocks: Vec<Block>,
+    /// How many of the blocks the ASDF file has. The others are the data of the HDUs around it.
+    pub own: usize,
+    /// If the ASDF file is in one of FITS.
+    pub hdus: Option<Hdus>,
     pieces: Vec<Lock<Option<Arc<Pieces>>>>,
 }
 
@@ -135,11 +142,6 @@ fn damaged<T>(what: impl std::fmt::Display) -> Result<T> {
 /// Where the tree is in these bytes, and where the search for the first block begins. None if it goes on behind them.
 fn tree_in(bytes: &[u8], is_all: bool) -> Result<Option<(usize, usize)>> {
     if !bytes.starts_with(b"#ASDF ") {
-        if bytes.starts_with(b"SIMPLE") {
-            return Err(Error::Unsupported(
-                "this is a FITS file. torchasdf reads only files that are ASDF as a whole".into(),
-            ));
-        }
         return Err(Error::File("this is no ASDF file".into()));
     }
     let mut at = 0;
@@ -174,6 +176,37 @@ impl Layout {
     pub fn of(file: &dyn Source) -> Result<Layout> {
         // The index is at the end, and will be needed as well.
         file.prepare(file.size().saturating_sub(FIRST / 2)..file.size());
+        if file.is_far() {
+            // With one question, although the first look is only at a few bytes.
+            file.prepare(0..FIRST.min(file.size()));
+        }
+        let mut start = [0; 9];
+        if file.size() > start.len() as u64 {
+            file.read_at(&mut start, 0)?;
+        }
+        if is_fits(&start) { Layout::in_fits(file) } else { Layout::alone(file) }
+    }
+
+    /// The layout of an ASDF file in one of FITS.
+    fn in_fits(file: &dyn Source) -> Result<Layout> {
+        let hdus = Hdus::of(file)?;
+        let range = hdus.asdf()?;
+        let mut layout = Layout::alone(&Part { file, range: range.clone() })?;
+        for block in &mut layout.blocks {
+            block.at += range.start;
+            block.end = block.end.saturating_add(range.start);
+        }
+        for Hdu { data: Range { start, end }, .. } in &hdus.list {
+            let (used, label, checksum) = (end - start, [0; 4], [0; 16]);
+            layout.blocks.push(Block { at: *start, used, size: used, label, checksum, end: *end, is_open: false });
+            layout.pieces.push(Lock::default());
+        }
+        layout.hdus = Some(hdus);
+        Ok(layout)
+    }
+
+    /// The layout of a file that is ASDF as a whole.
+    fn alone(file: &dyn Source) -> Result<Layout> {
         let mut len = FIRST;
         let (bytes, tree, end) = loop {
             len = len.min(file.size());
@@ -198,12 +231,18 @@ impl Layout {
             None => vec![],
         };
         let pieces = blocks.iter().map(|_| Lock::default()).collect();
-        Ok(Layout { tree, blocks, pieces })
+        Ok(Layout { tree, own: blocks.len(), blocks, hdus: None, pieces })
     }
 
     /// About how many bytes this takes in memory.
     pub fn memory(&self) -> usize {
-        100 * self.tree.len() + 150 * self.blocks.len()
+        let hdus = self.hdus.as_ref().map_or(0, Hdus::memory);
+        100 * self.tree.len() + 150 * self.blocks.len() + hdus
+    }
+
+    /// The block that arrays of other files are in, if they name this one.
+    pub fn first(&self) -> Option<&Block> {
+        self.blocks[..self.own].first()
     }
 
     /// The pieces of a block.
@@ -215,6 +254,42 @@ impl Layout {
         let pieces = Arc::new(pieces_of(file, &self.blocks[number])?);
         *self.pieces[number].lock() = Some(pieces.clone());
         Ok(pieces)
+    }
+}
+
+/// A part of a file, for somebody who takes it for a whole one.
+struct Part<'a> {
+    file: &'a dyn Source,
+    range: Range<u64>,
+}
+
+impl Part<'_> {
+    fn of(&self, range: Range<u64>) -> Range<u64> {
+        let place = |at: u64| self.range.end.min(self.range.start.saturating_add(at));
+        place(range.start)..place(range.end)
+    }
+}
+
+impl Source for Part<'_> {
+    fn size(&self) -> u64 {
+        self.range.end - self.range.start
+    }
+
+    fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
+        check(&(at..at.saturating_add(out.len() as u64)), self.size())?;
+        self.file.read_at(out, self.range.start + at)
+    }
+
+    fn prepare(&self, range: Range<u64>) {
+        self.file.prepare(self.of(range));
+    }
+
+    fn begin(&self, ranges: &[Range<u64>]) {
+        self.file.begin(&ranges.iter().map(|range| self.of(range.clone())).collect::<Vec<_>>());
+    }
+
+    fn is_far(&self) -> bool {
+        self.file.is_far()
     }
 }
 

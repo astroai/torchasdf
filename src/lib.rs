@@ -20,8 +20,10 @@
 pub mod array;
 pub mod blocks;
 pub mod file;
+pub mod fits;
 pub mod inline;
 pub mod mask;
+mod mend;
 #[cfg(feature = "python")]
 pub mod python;
 pub mod read;

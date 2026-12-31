@@ -35,7 +35,7 @@ fn missing<'a>(of: &Description, layout: &'a Layout) -> Result<Missing<'a>> {
             // Such an array can have `null` in the place of a number.
             Place::Inline(inline) if kind.size() > 0 => {
                 let place = Place::Inline(Inline { is_mask: true, ..(**inline).clone() }.into());
-                let one = Type::One { kind: Kind::Number(DType::Bool), is_big: false };
+                let one = Type::one(Kind::Number(DType::Bool), false);
                 Missing::Array(Box::new(Description { place, of: one, ..of.clone() }), 0)
             }
             _ => Missing::Nothing,
