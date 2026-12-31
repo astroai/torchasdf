@@ -200,7 +200,7 @@ def child(dataset, answers):
     answers.put(float(dataset.read(library="numpy").sum()))
 
 
-@pytest.mark.parametrize("method", ["fork", "spawn"])
+@pytest.mark.parametrize("method", multiprocessing.get_all_start_methods())
 def test_other_processes(tmp_path, method):
     path = write(tmp_path / "a.asdf", {"a": np.ones((2000, 3000)), "r": np.zeros(3, [("x", "f4")])}, "lz4")
     dataset = torchasdf.open(path)["a"]

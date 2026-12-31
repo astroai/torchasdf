@@ -4,7 +4,7 @@ State on 31 December 2026. For whoever goes on with it, a person or an agent. Th
 and writes, what it promises, and how to build and test it.
 
 - **What it is.** Arrays of ASDF files, such as the images of the Roman Space Telescope, into tensors and back, in Rust,
-  without the library asdf and NumPy. It stands on [bolide](https://github.com/astroai/bolide) at `34f15bce`.
+  without the library asdf and NumPy. It stands on [bolide](https://github.com/astroai/bolide) at `36315441`.
 - **State.** Its tests pass on Linux. All 181 arrays of an image, a mosaic and a segmentation of Roman equal those of asdf,
   bit by bit. Random files are the same whether asdf or torchasdf has written them, and whichever reads them. It is not on
   PyPI.
