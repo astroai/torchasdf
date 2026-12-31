@@ -111,12 +111,55 @@ def test_random_parts_of_all_kinds_of_views(tmp_path, monkeypatch, packing, dtyp
             same(file[name][index], view[index])
 
 
+@pytest.mark.parametrize("packing", [None, "lz4"])
+@pytest.mark.parametrize("dtype", ["u1", ">i2", "<f4", ">c16"])
+def test_long_arrays_in_another_order(tmp_path, packing, dtype):
+    """They are read in the order of the file, one part after the other."""
+    base = numbers((210, 230, 190), "u1", 4).astype(dtype)
+    views = {str(axes): base.transpose(axes) for axes in [(0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)]}
+    views["backward"] = base[::-1, ::2, ::-1].transpose(2, 1, 0)
+    wide = numbers((3, 1_100_000), "u1", 5).astype(dtype)
+    views |= {"wide": wide.T, "narrow": wide.reshape(-1, 3).T}
+    file = torchasdf.open(write(tmp_path / "a.asdf", views, packing, all_array_storage="internal"))
+    generator = np.random.default_rng(6)
+    for name, view in views.items():
+        same(file[name][...], view)
+        for _ in range(6):
+            index = random_index(generator, view.shape)
+            same(file[name][index], view[index])
+
+
+@pytest.mark.parametrize("packing", [None, "lz4"])
+def test_rows_that_share_their_numbers(tmp_path, packing):
+    base = numbers((40, 50), ">f4")
+    windows = np.lib.stride_tricks.sliding_window_view(base, (3, 5))[:10, :12]
+    views = {"windows": windows, "turned": windows.transpose(3, 1, 0, 2)}
+    data = write(tmp_path / "a.asdf", {"base": base}, packing).read_bytes()
+    # The library asdf would write each of them as an array of its own. One with more numbers than its block is refused.
+    text = data[: data.index(b"base:")]
+    for name, view in views.items():
+        of = f"source: 0, datatype: float32, byteorder: big, shape: {list(view.shape)}, strides: {list(view.strides)}"
+        text += f"{name}: !core/ndarray-1.1.0 {{{of}}}\n".encode()
+    (tmp_path / "b.asdf").write_bytes(text + b"...\n" + data[data.index(b"\xd3BLK") :])
+    file = torchasdf.open(tmp_path / "b.asdf")
+    generator = np.random.default_rng(7)
+    for name, view in views.items():
+        same(file[name][...], view)
+        for _ in range(60):
+            index = random_index(generator, view.shape)
+            same(file[name][index], view[index])
+        starts = generator.integers(0, 2, (20, 4))
+        crops = [view[tuple(slice(a, a + 2) for a in start)] for start in starts]
+        same(file[name].crops(starts, (2, 2, 2, 2)), np.stack(crops))
+
+
 def test_many_small_crops(tmp_path):
-    """They are read together, also where an array goes backward."""
+    """They are read together, also where an array goes backward, or has its columns one after the other."""
     cube = numbers((60, 40, 700), ">f4")
-    file = torchasdf.open(write(tmp_path / "a.asdf", {"a": cube, "b": cube[::-1, :, ::-2]}))
+    arrays = {"a": cube, "b": cube[::-1, :, ::-2], "c": np.asfortranarray(cube)}
+    file = torchasdf.open(write(tmp_path / "a.asdf", arrays))
     generator = np.random.default_rng(0)
-    for name, array in {"a": cube, "b": cube[::-1, :, ::-2]}.items():
+    for name, array in arrays.items():
         for shape in [(1, 1, 1), (4, 1, 9), (60, 1, 1), (3, 40, 100)]:
             limits = [length - size + 1 for length, size in zip(array.shape, shape)]
             starts = generator.integers(0, limits, (300, 3))
