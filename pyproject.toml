@@ -25,6 +25,7 @@ test = [
     "numpy",
     "pytest",
     "roman-datamodels",
+    "stdatamodels",
     "torch",
 ]
 

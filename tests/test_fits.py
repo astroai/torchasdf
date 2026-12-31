@@ -5,12 +5,11 @@ import pickle
 import asdf
 import numpy as np
 import pytest
+from astropy.io import fits
+from stdatamodels import asdf_in_fits
 
 import torchasdf
 from test_arrays import numbers, same
-
-fits = pytest.importorskip("astropy.io.fits")
-asdf_in_fits = pytest.importorskip("stdatamodels.asdf_in_fits")
 
 IMAGES = ["u1", "i1", "i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8"]
 # Astropy takes i1 for a column of yes and no.
@@ -19,7 +18,7 @@ COLUMNS = [*(kind for kind in IMAGES if kind != "i1"), "?", "c8", "c16", "S1", "
 
 def save(path, hdus, tree):
     """The arrays in `tree` that are the data of an HDU are only there."""
-    asdf_in_fits.write(path, tree, fits.HDUList([fits.PrimaryHDU(), *hdus]), overwrite=True)
+    asdf_in_fits.write(path, tree, fits.HDUList([fits.PrimaryHDU(), *hdus]))
     return path
 
 
@@ -72,9 +71,9 @@ def test_images_and_what_is_beside_them(cube):
 
 @pytest.mark.parametrize("dtype", IMAGES)
 def test_images_of_every_type(tmp_path, dtype):
-    for shape in [(3, 300, 700), (1,), (4, 1, 3), (0, 3)]:
+    for i, shape in enumerate([(3, 300, 700), (1,), (4, 1, 3), (0, 3)]):
         hdu = image("A", numbers(shape, dtype))
-        path = save(tmp_path / "a.fits", [hdu], {"a": hdu.data})
+        path = save(tmp_path / f"{i}.fits", [hdu], {"a": hdu.data})
         dataset = torchasdf.open(path)["a"]
         with asdf_in_fits.open(path) as file:
             array = np.asarray(file["a"]) if 0 not in shape else np.zeros(shape, dtype)
@@ -114,24 +113,23 @@ def test_tables(tmp_path, seed):
     same(dataset["c0"][3:9], table["c0"][3:9])
     # The same as an ASDF file of its own, where such numbers and texts have other bytes.
     for i, how in enumerate([{}, {"compression": "lz4"}, {"inline": True}]):
-        if seed == 3 and i == 2:
-            continue
-        torchasdf.write(tmp_path / "b.asdf", file.tree, overwrite=True, **how)
-        same_table(torchasdf.open(tmp_path / "b.asdf", "numpy")["t"][...], table)
-        if i < 2:
-            with asdf.open(tmp_path / "b.asdf") as other:
-                assert np.array_equal(other["t"], table)
-    torchasdf.write(tmp_path / "b.asdf", {"one": dataset["c4"], "two": dataset["c13"]}, overwrite=True)
-    with asdf.open(tmp_path / "b.asdf") as other:
+        copy = tmp_path / f"{i}.asdf"
+        torchasdf.write(copy, file.tree, **how)
+        same_table(torchasdf.open(copy, "numpy")["t"][...], table)
+        with asdf.open(copy) as other:
+            assert np.array_equal(other["t"], table)
+    torchasdf.write(tmp_path / "columns.asdf", {"one": dataset["c4"], "two": dataset["c13"]})
+    with asdf.open(tmp_path / "columns.asdf") as other:
         assert np.array_equal(other["one"], table["c4"])
         assert np.array_equal(other["two"], table["c13"])
 
 
 def test_a_copy_as_an_asdf_file(cube, tmp_path):
     path, wanted = cube
-    for how in ({}, {"compression": "zlib"}, {"external": ["dq", "data"]}):
-        torchasdf.write(tmp_path / "copy.asdf", torchasdf.open(path).tree, overwrite=True, **how)
-        with asdf.open(tmp_path / "copy.asdf") as file:
+    for i, how in enumerate([{}, {"compression": "zlib"}, {"external": ["dq", "data"]}]):
+        copy = tmp_path / f"copy{i}.asdf"
+        torchasdf.write(copy, torchasdf.open(path).tree, **how)
+        with asdf.open(copy) as file:
             found = {"data": file["data"], "dq": file["dq"], "slits/0/data": file["slits"][0]["data"]}
             for name, array in found.items():
                 assert array.dtype == wanted[name].dtype.newbyteorder(array.dtype.byteorder)
@@ -140,19 +138,16 @@ def test_a_copy_as_an_asdf_file(cube, tmp_path):
 
 def test_blocks_of_the_file_inside(tmp_path):
     """They can be packed, and one at the end can be open."""
-    path = tmp_path / "a.fits"
     data = numbers((200, 300), "f4")
-    for how in ({"all_array_compression": "lz4"}, {"all_array_compression": "zlib"}, {"stream": True}):
-        inside = tmp_path / "a.asdf"
-        if "stream" in how:
-            torchasdf.write(inside, {"a": data}, stream="a", overwrite=True)
-        else:
-            asdf.AsdfFile({"a": data}).write_to(inside, **how)
-        cells = np.frombuffer(inside.read_bytes(), "u1")[None]
+    for how in ({"compression": "lz4"}, {"compression": "zlib"}, {"stream": "a"}):
+        name = "_".join(how.values())
+        torchasdf.write(tmp_path / f"{name}.asdf", {"a": data}, **how)
+        cells = np.frombuffer((tmp_path / f"{name}.asdf").read_bytes(), "u1")[None]
         column = fits.Column("ASDF_METADATA", f"{cells.size}B", array=cells)
         table = fits.BinTableHDU.from_columns([column], name="ASDF")
-        for hdus in ([table], [table, image("LAST", data)], [fits.ImageHDU(cells[0], name="ASDF")]):
-            fits.HDUList([fits.PrimaryHDU(data), *hdus]).writeto(path, overwrite=True)
+        for i, hdus in enumerate([[table], [table, image("LAST", data)], [fits.ImageHDU(cells[0], name="ASDF")]]):
+            path = tmp_path / f"{name}_{i}.fits"
+            fits.HDUList([fits.PrimaryHDU(data), *hdus]).writeto(path)
             file = torchasdf.open(path)
             same(file["a"][...], data)
             same(file["a"][100:150, 7], data[100:150, 7])
@@ -251,12 +246,12 @@ def test_what_only_torchfits_reads(tmp_path):
         with pytest.raises(NotImplementedError, match="torchfits"):
             file[name]
     assert file.arrays() == {}
-    fits.HDUList([fits.PrimaryHDU(data)]).writeto(path, overwrite=True)
+    fits.HDUList([fits.PrimaryHDU(data)]).writeto(tmp_path / "b.fits")
     with pytest.raises(NotImplementedError, match="has no ASDF in it. torchfits"):
-        torchasdf.open(path)
+        torchasdf.open(tmp_path / "b.fits")
 
 
-def test_files_that_end_too_early(cube):
+def test_files_that_end_too_early(cube, tmp_path):
     path, _ = cube
     whole = path.read_bytes()
     # The last HDU has the ASDF, and zeros behind it.
@@ -267,8 +262,8 @@ def test_files_that_end_too_early(cube):
     # Somebody has cut it off within the last image, behind the ASDF.
     data = numbers((300, 400), "f4")
     hdus = [fits.PrimaryHDU(), inside(f"a: {source('fits:A,1')}"), image("A", data)]
-    fits.HDUList(hdus).writeto(path, overwrite=True)
-    file = torchasdf.open(path.read_bytes()[:-100_000])
+    fits.HDUList(hdus).writeto(tmp_path / "last.fits")
+    file = torchasdf.open((tmp_path / "last.fits").read_bytes()[:-100_000])
     with pytest.raises(NotImplementedError, match="ends before"):
         file["a"]
 
@@ -277,11 +272,10 @@ def test_another_file_in_its_place(cube, tmp_path):
     path, wanted = cube
     file = torchasdf.open(path)
     hdus = [image("DQ", wanted["dq"] + 1), image("SCI", wanted["data"] + 1)]
-    save(tmp_path / "new.fits", hdus, {"data": hdus[1].data, "dq": hdus[0].data})
-    (tmp_path / "new.fits").replace(path)
+    save(tmp_path / "new.fits", hdus, {"data": hdus[1].data, "dq": hdus[0].data}).replace(path)
     same(file["data"][...], wanted["data"] + 1)
     hdus = [image("SCI", wanted["data"].astype("f8"))]
-    save(path, hdus, {"data": hdus[0].data})
+    save(tmp_path / "new.fits", hdus, {"data": hdus[0].data}).replace(path)
     with pytest.raises(OSError, match="another array"):
         file["data"][...]
 
