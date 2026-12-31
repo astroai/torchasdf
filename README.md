@@ -73,9 +73,10 @@ From a server, the first cutout of the file of Roman, which has 207 MB, brings 9
 Webb with 464 images opens with 17 requests, and one with a few large images takes about two for each of them.
 
 A piece of LZ4 stays in memory once it was needed twice, and a block of zlib or bzip2, which has only one piece, at
-once. `torchasdf.keep_unpacked(bytes)` sets how much memory they can take, which is 256 MB otherwise. Nothing stays from
-a file that somebody has written less than three seconds ago, because its times do not tell yet whether it changes again.
-So the first reads of a new file are slower.
+once. `torchasdf.keep_unpacked(bytes)` sets how much memory they can take, which is 256 MB otherwise. Nothing stays while
+the times of a file do not tell yet whether somebody changes it again, so the first reads of a new file are slower. That
+is over after 20 milliseconds on the usual file systems of Linux, after three seconds on macOS, and after a minute on
+network disks. On Windows, nothing stays at all.
 
 ## What it reads
 
@@ -141,10 +142,11 @@ of 0) are an error. There is no change of a file in its place, apart from rows f
   either library has written.
 - A damaged file gives an error, or the numbers that are in it. `file.check()` compares the blocks with their checksums.
 - One call reads one version of the file, also while another program writes to it. If the array has another shape or
-  type since the file was opened, that is an error, and so is a copy from a file that has changed. Only Linux tells
-  that a write over the bytes of a file is under way, so on macOS and Windows a read can have some of the old ones and
-  some of the new ones then. A new file in the place of the old one, as `write` makes it, is safe everywhere. Windows
-  can refuse that to other programs for a moment while somebody opens the old one, and they have to try again.
+  type since the file was opened, that is an error, and so is a copy from a file that has changed. macOS does not tell
+  that a write over the bytes of a file is under way, and neither do many network disks, so a read can have some of the
+  old ones and some of the new ones there. A new file in the place of the old one, as `write` makes it, is safe
+  everywhere. Windows can refuse that to other programs for a moment while somebody opens the old one, and they have to
+  try again.
 - Files and datasets can go to other processes, so that they work in a `DataLoader` with workers.
 
 ## Install

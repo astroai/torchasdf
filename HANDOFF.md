@@ -5,7 +5,7 @@ and writes, what it promises, and how to build and test it.
 
 - **What it is.** Arrays of ASDF files, such as the images of the Roman Space Telescope, and of FITS files with ASDF in
   them, such as those of Webb, into tensors and back, in Rust, without the library asdf and NumPy. It stands on
-  [bolide](https://github.com/astroai/bolide) at `8ca5861c`.
+  [bolide](https://github.com/astroai/bolide) at `952abc6b`.
 - **State.** Its tests pass on Linux with x86-64 and ARM, on macOS and on Windows. All arrays of these real files equal
   those of asdf and stdatamodels, bit by bit: an image, a mosaic and a segmentation of Roman, 58 files of Webb, of
   22 kinds, and 198 reference files of both. Random files are the same whether asdf or torchasdf has written them, and
@@ -53,5 +53,7 @@ is right. asdf fills in what its schemas have as a default, which torchasdf does
    of the CPU stand for others in the tests.
 3. io-harness asks it about public files, damaged ones and servers. One question stays refused: a server that sends the
    whole file when it is asked for a part.
-4. A new commit of bolide has to be taken by all libraries that stand on it at the same time. bolide's own `HANDOFF.md`
+4. On Windows, no file stays open from one request to the next, so each of them reads the tree again, and unpacks a block
+   of zlib again. bolide's `HANDOFF.md` has an idea for it.
+5. A new commit of bolide has to be taken by all libraries that stand on it at the same time. bolide's own `HANDOFF.md`
    has the list.
