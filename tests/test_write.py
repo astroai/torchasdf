@@ -373,10 +373,6 @@ def test_shared_things_stay_shared(tmp_path):
     with asdf.open(tmp_path / "a.asdf") as file:
         assert file["one"] is file["other"]
         assert file["again"] is file["one"]["a"]
-    inside = {}
-    inside["a"] = [inside]
-    with pytest.raises(ValueError, match="is in itself"):
-        torchasdf.write(tmp_path / "b.asdf", inside)
     deep = []
     for _ in range(1000):
         deep = [deep]

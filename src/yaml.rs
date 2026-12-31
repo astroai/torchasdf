@@ -153,6 +153,8 @@ impl Text<'_> {
         if let Some(known) = self.flat[id] {
             return known;
         }
+        // One that is in itself is not.
+        self.flat[id] = Some(false);
         let is_flat = match &self.tree.node(id).value {
             Value::List(items) => items.iter().all(|item| self.is_flat(*item)),
             Value::Map(pairs) => pairs.is_empty(),

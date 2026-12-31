@@ -20,7 +20,7 @@ use super::give::{Wish, read_all};
 use super::{Dataset, File, Inner, plain};
 use crate::array::{Description, Field, Kind, Place, Type, dense, is_array};
 use crate::blocks::Codec;
-use crate::read::{Open, read_bytes};
+use crate::read::{Open, read_bytes, read_usual};
 use crate::tree::{COMPLEX, Float, Id, Node, Tree, Value, complex_text, is_time};
 use crate::write::{Content, Document, NewBlock, Sink, append as append_rows};
 
@@ -160,8 +160,8 @@ struct Builder<'py> {
     open: Option<NewBlock>,
     /// The nodes of objects, by their addresses. The objects have to stay as long as this.
     made: HashMap<usize, (Id, Bound<'py, PyAny>)>,
-    /// Those that somebody is just looking at.
-    around: Vec<usize>,
+    /// The addresses of those that somebody is just looking at, with a node if something in them leads back to them.
+    around: Vec<(usize, Option<Id>)>,
     /// Whether the library asdf knows a class, by its address.
     classes: HashMap<usize, (bool, Bound<'py, PyAny>)>,
     /// Objects that only the library asdf knows, with the nodes that they get, and their paths.
@@ -239,16 +239,20 @@ impl<'py> Builder<'py> {
         if let Some((id, _)) = self.made.get(&address) {
             return Ok(*id);
         }
-        if self.around.contains(&address) {
-            return Err(PyValueError::new_err(format!("{path:?} is in itself")));
+        if let Some((_, node)) = self.around.iter_mut().find(|(known, _)| *known == address) {
+            return Ok(*node.get_or_insert_with(|| self.tree.add(Node::new(Value::Null))));
         }
         if self.around.len() >= DEEPEST {
             return Err(PyValueError::new_err(format!("{path:?} is too deep. ASDF has no more than 100 levels here")));
         }
-        self.around.push(address);
+        self.around.push((address, None));
         let id = self.build(object, path);
-        self.around.pop();
-        let id = id?;
+        let node = self.around.pop().and_then(|(_, node)| node);
+        let mut id = id?;
+        if let Some(node) = node {
+            self.tree.set(node, self.tree.node(id).clone());
+            id = node;
+        }
         self.made.insert(address, (id, object.clone()));
         Ok(id)
     }
@@ -289,7 +293,7 @@ impl<'py> Builder<'py> {
                 let text = format!("torchasdf cannot read the array {path:?}, so it cannot write it to another file");
                 return Err(Error::Unsupported(text).into());
             }
-            let value = shallow(&self.tree.node(id).value);
+            let value = self.tree.node(id).value.clone();
             return Ok(self.tree.add(Node { tag: tag.map(Arc::from), value }));
         }
         if is("Masked")? {
@@ -534,7 +538,7 @@ impl<'py> Builder<'py> {
                 let parts = read_all(&dataset.file, self.py, &[(dataset, all)], &wish)?;
                 let mask = parts.into_iter().flatten().find_map(|(_, mask)| mask);
                 let mask = mask.ok_or_else(|| Error::Internal("the mask was not read".into()))?;
-                let of = Type::One { kind: Kind::Number(DType::Bool), is_big: false };
+                let of = Type::one(Kind::Number(DType::Bool), false);
                 let new = New::dense(Arc::new(Made(mask)), of, about.shape.clone())?;
                 Some(self.array(new, None, &below(path, "mask"))?)
             }
@@ -551,11 +555,16 @@ impl<'py> Builder<'py> {
     fn described(&mut self, file: &Arc<Inner>, about: &Description, mask: Option<Id>, path: &str) -> PyResult<Id> {
         let open = self.pinned(file)?;
         let content = match &about.place {
+            Place::Block(_) if !about.of.is_usual() => {
+                let (bytes, of) = away(self.py, || read_usual(&open, about))?;
+                let new = New::dense(Arc::new(Made(bytes)), of, about.shape.clone())?;
+                return self.array(new, mask, path);
+            }
             Place::Block(number) => Content::Block(open, *number),
             Place::Outside(name) => {
                 let other = away(self.py, || {
                     let other = open.outside.open(name)?;
-                    match other.layout.blocks.first() {
+                    match other.layout.first() {
                         Some(block) => about.check(block.size)?,
                         None => return Err(Error::File(format!("{name} should have a block, and has none"))),
                     }
@@ -584,7 +593,15 @@ impl<'py> Builder<'py> {
     }
 
     fn inline(&mut self, file: &Arc<Inner>, data: Id, about: &Description, mask: Option<Id>) -> PyResult<Id> {
-        let data = self.copy(file, data, "")?;
+        let tree = &file.layout.tree;
+        let data = match &tree.node(data).value {
+            // An array that is only a list, without a map around it.
+            Value::List(items) if is_array(tree, data) => {
+                let items = items.iter().map(|item| self.copy(file, *item, "")).collect::<PyResult<_>>()?;
+                self.node(Value::List(items))
+            }
+            _ => self.copy(file, data, "")?,
+        };
         let (datatype, _) = datatype(&mut self.tree, &about.of);
         let shape = self.tree.add_ints(about.shape.iter().map(|len| *len as i64));
         let mut pairs = vec![("data", data), ("datatype", datatype), ("shape", shape)];
@@ -598,22 +615,19 @@ impl<'py> Builder<'py> {
         if let Some(known) = self.copied.get(&key) {
             return Ok(*known);
         }
+        // It is there before what is in it, because that can lead back to it.
+        let made = self.node(Value::Null);
+        self.copied.insert(key, made);
         let tree = &file.layout.tree;
         let node = tree.node(id);
         // The elements of an array in the tree have no path, and are no arrays either.
-        let made = if is_array(tree, id) {
+        let new = if is_array(tree, id) {
             let about = Description::of(&file.layout, id)?;
             let mask = about.mask.map(|mask| self.copy(file, mask, &below(path, "mask"))).transpose()?;
-            self.described(file, &about, mask, path)?
+            let id = self.described(file, &about, mask, path)?;
+            self.tree.node(id).clone()
         } else {
             let value = match &node.value {
-                Value::Null => Value::Null,
-                Value::Bool(value) => Value::Bool(*value),
-                Value::Int(number) => Value::Int(*number),
-                Value::Long(digits) => Value::Long(digits.clone()),
-                Value::Float(number) => Value::Float(*number),
-                Value::Text(text) => Value::Text(text.clone()),
-                Value::Time(text) => Value::Time(text.clone()),
                 Value::List(items) => {
                     let items = items.iter().enumerate();
                     let items = items.map(|(i, item)| self.copy(file, *item, &below(path, &i.to_string())));
@@ -627,10 +641,11 @@ impl<'py> Builder<'py> {
                     }
                     Value::Map(made)
                 }
+                value => value.clone(),
             };
-            self.tree.add(Node { tag: node.tag.clone(), value })
+            Node { tag: node.tag.clone(), value }
         };
-        self.copied.insert(key, made);
+        self.tree.set(made, new);
         Ok(made)
     }
 
@@ -650,9 +665,7 @@ impl<'py> Builder<'py> {
         for ((id, _, path), object) in foreign.iter().zip(objects) {
             let made = self.copy(&file, *object, path)?;
             // The place was there before anybody knew what comes there. A shared one is there twice then.
-            let Node { tag, value } = self.tree.node(made);
-            let node = Node { tag: tag.clone(), value: shallow(value) };
-            self.tree.set(*id, node);
+            self.tree.set(*id, self.tree.node(made).clone());
         }
         let extensions = tree.find("history/extensions").and_then(|id| tree.list(id)).unwrap_or_default();
         extensions.iter().map(|id| self.copy(&file, *id, "")).collect()
@@ -754,7 +767,7 @@ fn take<'py>(object: &Bound<'py, PyAny>, path: &str) -> PyResult<Taken<'py>> {
         let text = format!("{path:?}: ASDF has no type for bfloat16. float32 has all of its numbers");
         return Err(PyTypeError::new_err(text));
     }
-    let of = Type::One { kind: Kind::Number(view.dtype()), is_big: view.is_swapped() != cfg!(target_endian = "big") };
+    let of = Type::one(Kind::Number(view.dtype()), view.is_swapped() != cfg!(target_endian = "big"));
     let shape = view.shape().iter().map(|len| *len as u64).collect();
     Ok(Taken::Array(New::dense(shared(view)?, of, shape)?, mask))
 }
@@ -764,10 +777,10 @@ fn type_of(about: &Bound<'_, PyAny>, is_big: bool) -> PyResult<Type> {
     let unknown = |name: &str| PyTypeError::new_err(format!("ASDF has no type for {name}"));
     if let Ok(name) = about.extract::<String>() {
         let kind = Kind::Number(DType::named(&name).ok_or_else(|| unknown(&name))?);
-        return Ok(Type::One { kind, is_big });
+        return Ok(Type::one(kind, is_big));
     }
     if let Ok((name, len)) = about.extract::<(String, usize)>() {
-        return Ok(Type::One { kind: if name == "ascii" { Kind::Ascii(len) } else { Kind::Ucs4(len) }, is_big });
+        return Ok(Type::one(if name == "ascii" { Kind::Ascii(len) } else { Kind::Ucs4(len) }, is_big));
     }
     let (mut fields, mut size) = (vec![], 0);
     for field in about.try_iter()? {
@@ -778,21 +791,6 @@ fn type_of(about: &Bound<'_, PyAny>, is_big: bool) -> PyResult<Type> {
         size += len;
     }
     Ok(Type::Record { fields, size })
-}
-
-/// The same value with the same nodes below it.
-fn shallow(value: &Value) -> Value {
-    match value {
-        Value::Null => Value::Null,
-        Value::Bool(value) => Value::Bool(*value),
-        Value::Int(number) => Value::Int(*number),
-        Value::Long(digits) => Value::Long(digits.clone()),
-        Value::Float(number) => Value::Float(*number),
-        Value::Text(text) => Value::Text(text.clone()),
-        Value::Time(text) => Value::Time(text.clone()),
-        Value::List(items) => Value::List(items.clone()),
-        Value::Map(pairs) => Value::Map(pairs.clone()),
-    }
 }
 
 /// A day or a moment as YAML has it.
@@ -833,7 +831,7 @@ fn quoted(name: &str) -> String {
 /// The node for a type, and whether its bytes have the highest one first.
 fn datatype(tree: &mut Tree, of: &Type) -> (Id, bool) {
     match of {
-        Type::One { kind, is_big } => {
+        Type::One { kind, is_big, .. } => {
             let id = match kind {
                 Kind::Number(DType::Bool) => tree.add_text("bool8"),
                 Kind::Number(dtype) => tree.add_text(dtype.name()),
@@ -877,7 +875,7 @@ fn lists(tree: &mut Tree, bytes: &[u8], of: &Type, shape: &[u64]) -> bolide_base
 
 fn element(tree: &mut Tree, bytes: &[u8], of: &Type) -> bolide_base::Result<Id> {
     let (kind, is_big) = match of {
-        Type::One { kind, is_big } => (*kind, *is_big),
+        Type::One { kind, is_big, .. } => (*kind, *is_big),
         Type::Record { fields, .. } => {
             let mut items = vec![];
             for field in fields {

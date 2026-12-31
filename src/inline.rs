@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bolide_base::{DType, Error, Result};
 
-use crate::array::{Description, Field, Kind, Place, Type, dense, mask_of, shape_of, type_of};
+use crate::array::{Description, Field, Kind, MOST_AXES, Place, Type, dense, mask_of, shape_of, type_of};
 use crate::tree::{COMPLEX, Float, Id, Node, Tree, Value, complex, complex_text};
 
 /// An array in the tree, which becomes bytes before anybody reads parts of it.
@@ -39,6 +39,10 @@ pub fn describe(tree: &Tree, id: Id, data: Id) -> Result<Description> {
         if is_record {
             break;
         }
+        // A list can be in itself.
+        if shape.len() == MOST_AXES {
+            return damaged("an array has an impossible shape");
+        }
         shape.push(items.len() as u64);
         match items.first() {
             Some(first) => at = *first,
@@ -54,7 +58,7 @@ pub fn describe(tree: &Tree, id: Id, data: Id) -> Result<Description> {
                 kind = wider(kind, tree, leaf)?;
                 Ok(())
             })?;
-            native(Type::One { kind: kind.unwrap_or(Kind::Number(DType::Float64)), is_big: false })
+            native(Type::one(kind.unwrap_or(Kind::Number(DType::Float64)), false))
         }
     };
     // An empty array says here how long its other axes are.
@@ -73,7 +77,7 @@ pub fn describe(tree: &Tree, id: Id, data: Id) -> Result<Description> {
 /// The same type with the bytes in the order of this machine.
 fn native(of: Type) -> Type {
     match of {
-        Type::One { kind, .. } => Type::One { kind, is_big: cfg!(target_endian = "big") },
+        Type::One { kind, .. } => Type::one(kind, cfg!(target_endian = "big")),
         Type::Record { fields, size } => {
             let fields = fields.into_iter().map(|field| Field { of: native(field.of), ..field });
             Type::Record { fields: fields.collect(), size }

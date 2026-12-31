@@ -124,6 +124,41 @@ def test_an_array_with_several_names(tmp_path):
     lists = "".join(f"l{i}: &l{i} [{', '.join([f'*l{i - 1}'] * 10)}]\n" for i in range(1, 30))
     text = f"l0: &l0 [!core/ndarray-1.1.0 [1, 2]]\n{lists}"
     assert list(tree_of(text).arrays()) == ["l0/0"]
+    # With fewer of them, one can list them all.
+    file = tree_of("l0: &l0 [!core/ndarray-1.1.0 [1, 2]]\nl1: &l1 [*l0, *l0]\nl2: {x: *l1}")
+    assert list(file.arrays()) == ["l0/0", "l1/0/0", "l1/1/0", "l2/x/0/0", "l2/x/1/0"]
+
+
+def test_a_tree_that_leads_back_to_itself(tmp_path):
+    """The inverse of a transform can have the transform as its own inverse, as in files of Webb."""
+    text = """
+a: &a !<tag:example.org:thing>
+  inverse: &b {inverse: *a, data: !core/ndarray-1.1.0 [1, 2]}
+b: *b
+list: &list [1, *list]
+"""
+    first = tree_of(text)
+    torchasdf.write(tmp_path / "a.asdf", first.tree)
+    for file in (first, torchasdf.open(tmp_path / "a.asdf")):
+        tree = file.tree
+        assert tree["a"]["inverse"]["inverse"] is tree["a"]
+        assert tree["a"]["inverse"] is tree["b"]
+        assert tree["list"][1] is tree["list"]
+        assert file["b/inverse/inverse"].keys() == {"inverse", "data"}
+        assert file.tag("b/inverse") == "tag:example.org:thing"
+        assert list(file.arrays()) == ["a/inverse/data", "b/data"]
+        assert file.read(["b/data"])["b/data"].tolist() == [1, 2]
+        pickle.loads(pickle.dumps(file))
+    with asdf.open(tmp_path / "a.asdf", ignore_unrecognized_tag=True) as other:
+        assert other["a"]["inverse"]["inverse"]["inverse"]["data"].tolist() == [1, 2]
+
+
+def test_ordered_maps():
+    """Astropy has written the notes of its tables like that."""
+    file = tree_of("m: !!omap\n- b: 1\n- a: !core/ndarray-1.1.0 [2, 3]\n- c: !!omap []\n")
+    assert list(file.tree["m"]) == ["b", "a", "c"]
+    assert file["m/a"][...].tolist() == [2, 3]
+    assert file["m/c"] == {}
 
 
 def test_checksums(tmp_path):
