@@ -488,7 +488,6 @@ def test_targets(tmp_path):
         (torch.ones(2, dtype=torch.bfloat16), TypeError, "bfloat16"),
         (torch.eye(3).to_sparse(), TypeError, "to_dense"),
         (np.array(["2020-01-01"], "M8[D]"), TypeError, "astropy"),
-        (np.ones(3, np.longdouble), TypeError, "longdouble|float128|float96"),
         (np.array([object()]), TypeError, "object"),
         (object(), TypeError, "object"),
         ({(1, 2): 3}, TypeError, "key"),
@@ -499,6 +498,17 @@ def test_what_has_no_place_in_a_file(tmp_path, value, error, what):
     with pytest.raises(error, match=what):
         torchasdf.write(tmp_path / "a.asdf", {"a": value})
     assert list(tmp_path.iterdir()) == []
+
+
+def test_long_doubles(tmp_path):
+    """They are longer than a float64 on some machines, and the same on Macs with ARM and on Windows."""
+    value = np.ones(3, np.longdouble)
+    if value.itemsize == 8:
+        torchasdf.write(tmp_path / "a.asdf", {"a": value})
+        same(torchasdf.open(tmp_path / "a.asdf")["a"][...], value.astype("f8"))
+    else:
+        with pytest.raises(TypeError, match="longdouble|float128|float96"):
+            torchasdf.write(tmp_path / "a.asdf", {"a": value})
 
 
 def test_a_file_that_changes_meanwhile(tmp_path):
