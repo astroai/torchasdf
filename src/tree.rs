@@ -292,10 +292,17 @@ impl Tree {
         self.nodes[id] = node;
     }
 
-    /// Whether something in it needs version 1.5.0 of the standard, and not 1.6.0.
+    /// Whether something in it needs version 1.5.0 of the standard, and not 1.6.0, which has no numbers with a point,
+    /// days, bytes or nothing as the keys of a map.
     pub fn is_old(&self) -> bool {
-        let tags = self.nodes.iter().filter_map(|node| node.tag.as_deref()?.strip_prefix(crate::yaml::STANDARD));
-        tags.into_iter().any(|tag| OLD.contains(&tag))
+        self.nodes.iter().any(|node| {
+            let tag = node.tag.as_deref();
+            let is_new = |key: Id| matches!(self.nodes[key].value, Value::Text(_) | Value::Int(_) | Value::Bool(_));
+            match &node.value {
+                Value::Map(pairs) if tag != Some(SET) && !pairs.iter().all(|(key, _)| is_new(*key)) => true,
+                _ => tag.and_then(|tag| tag.strip_prefix(crate::yaml::STANDARD)).is_some_and(|tag| OLD.contains(&tag)),
+            }
+        })
     }
 
     /// Give another tag to everything with this one.

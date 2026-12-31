@@ -134,9 +134,8 @@ impl Text<'_> {
 
     fn key(&mut self, id: Id, depth: usize) -> Result<()> {
         let node = self.tree.node(id);
-        if !matches!(node.value, Value::Text(_) | Value::Int(_) | Value::Bool(_) | Value::Long(_)) || node.tag.is_some()
-        {
-            return Err(Error::Argument("the keys of a map are texts, whole numbers, True or False".into()));
+        if matches!(node.value, Value::List(_) | Value::Map(_)) || node.tag.is_some() {
+            return Err(Error::Argument("a list, a map, or something with a tag is no key of a map".into()));
         }
         let from = self.out.len();
         self.leaf(id);

@@ -13,7 +13,8 @@ and writes, what it promises, and how to build and test it.
 
 ## Decisions
 
-- Version 1.6.0 of the standard, unless something in the tree has a tag that the library asdf knows only in 1.5.0.
+- Version 1.6.0 of the standard, unless something in the tree has a tag that the library asdf knows only in 1.5.0, or a
+  map has keys that only 1.5.0 allows, such as 14.0.
 - No schemas. The library asdf has them, and `file.object` and roman_datamodels go through it.
 - Objects of Astropy also go through the library asdf, both ways, so their tags and versions are never ours to follow.
 - A copy keeps blocks packed, with their checksums. Only another `compression` unpacks them.
@@ -43,7 +44,7 @@ Files of the archives have what no test has thought of, so new kinds of them are
 | CRDS, NIRSpec `chromcorr` | arrays with two names |
 | Zenodo 23006149 | `!!omap`, from Astropy's tables |
 | CRDS, `roman_wfi_saturation_0036.asdf` | columns one after the other: each number of a box with steps was a request of its own |
-| Zenodo 4721394 | a key that is the number 14.0, which a path called 14, and `!!binary` |
+| Zenodo 4721394 | keys such as the number 14.0, which a path called 14 and no copy could have, and `!!binary` |
 
 Webb's files are at `https://stpubdata.s3.us-east-1.amazonaws.com/jwst/public/`, and the reference files of both
 telescopes at `https://jwst-crds.stsci.edu/unchecked_get/references/jwst/` and

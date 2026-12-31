@@ -54,7 +54,7 @@ i: 'j'}
 k: !!omap
 - l: &l [*l]
 - m: 1
-n: {14.0: !!binary Q09OVkVSR0U=, 1.0e-7: !!binary "a b"}
+n: {14.0: !!binary Q09OVkVSR0U=, 1.0e-7: !!binary "a b", ~: 1, 2026-01-02: 2, .nan: 3, !!binary Q09O: 4}
 o: !!set {x, 3, 2.5}
 """
 head = "#ASDF 1.0.0\n#ASDF_STANDARD 1.6.0\n%YAML 1.1\n%TAG ! tag:stsci.edu:asdf/\n--- !core/asdf-1.1.0\n"

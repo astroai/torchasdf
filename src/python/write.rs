@@ -343,16 +343,14 @@ impl<'py> Builder<'py> {
             for item in object.call_method0("items")?.try_iter()? {
                 let (key, value): (Bound<'_, PyAny>, Bound<'_, PyAny>) = item?.extract()?;
                 let name = below(path, key.str()?.to_cow()?.as_ref());
-                let key = key_of(&key, &name)?;
-                let value = self.convert(&value, &name)?;
-                pairs.push((self.node(key), value));
+                pairs.push((self.key(&key, &name)?, self.convert(&value, &name)?));
             }
             Value::Map(pairs)
         } else if object.is_instance_of::<PySet>() {
             // A set has another order each time, and a file should not.
-            let mut keys = object.try_iter()?.map(|key| key_of(&key?, path)).collect::<PyResult<Vec<_>>>()?;
-            keys.sort_by_cached_key(|key| format!("{key:?}"));
-            let pairs = keys.into_iter().map(|key| (self.node(key), self.node(Value::Null))).collect();
+            let mut keys = object.try_iter()?.map(|key| self.key(&key?, path)).collect::<PyResult<Vec<_>>>()?;
+            keys.sort_by_cached_key(|key| format!("{:?}", self.tree.node(*key).value));
+            let pairs = keys.into_iter().map(|key| (key, self.node(Value::Null))).collect();
             return Ok(Some(self.tree.add(Node { tag: Some(SET.into()), value: Value::Map(pairs) })));
         } else if object.is_instance_of::<PyList>() || object.is_instance_of::<PyTuple>() {
             let mut items = vec![];
@@ -370,6 +368,25 @@ impl<'py> Builder<'py> {
             return Ok(None);
         };
         Ok(Some(self.node(value)))
+    }
+
+    /// The key of a map, or something in a set, which is at `path`.
+    fn key(&mut self, key: &Bound<'py, PyAny>, path: &str) -> PyResult<Id> {
+        if key.is_instance_of::<PyString>() {
+            let value = Value::Text(key.extract()?);
+            return Ok(self.node(value));
+        }
+        let is_one = key.is_none()
+            || key.is_instance_of::<PyInt>() && key.extract::<i64>().is_ok()
+            || key.is_instance_of::<PyFloat>()
+            || key.is_instance_of::<PyBytes>()
+            || time(key)?.is_some();
+        if !is_one {
+            let what = "a str, a number of up to 64 bits, a day, bytes or None";
+            let text = format!("{path:?}: a key, or a part of a set, is {what}, and not {}", key.repr()?);
+            return Err(PyTypeError::new_err(text));
+        }
+        self.convert(key, path)
     }
 
     /// Whether this belongs to a class for which the library asdf has a converter. Nobody asks if nobody uses it.
@@ -728,23 +745,6 @@ enum Taken<'py> {
     /// Something that is more than its numbers.
     Foreign,
     Unknown,
-}
-
-/// The key of a map, or something in a set, which is at `path`.
-fn key_of(key: &Bound<'_, PyAny>, path: &str) -> PyResult<Value> {
-    if key.is_instance_of::<PyString>() {
-        return Ok(Value::Text(key.extract()?));
-    }
-    if key.is_instance_of::<PyBool>() {
-        return Ok(Value::Bool(key.extract()?));
-    }
-    if key.is_instance_of::<PyInt>()
-        && let Ok(number) = key.extract()
-    {
-        return Ok(Value::Int(number));
-    }
-    let text = format!("{path:?}: a key, or a part of a set, is a str, a bool or an int, and not {}", key.repr()?);
-    Err(PyTypeError::new_err(text))
 }
 
 fn take<'py>(object: &Bound<'py, PyAny>, path: &str) -> PyResult<Taken<'py>> {
