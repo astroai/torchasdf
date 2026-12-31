@@ -18,6 +18,8 @@ pub const COMPLEX: &str = "tag:stsci.edu:asdf/core/complex-";
 const CONSTANT: &str = "tag:stsci.edu:asdf/core/constant-";
 /// What the tags of YAML itself begin with.
 const YAML: &str = "tag:yaml.org,2002:";
+/// The tag of a map whose keys are a set.
+pub const SET: &str = "tag:yaml.org,2002:set";
 
 /// Tags that the library asdf knows in files of version 1.5.0 of the standard and before, and in no newer one.
 const OLD: [&str; 6] = [
@@ -51,6 +53,8 @@ pub enum Value {
     Text(String),
     /// A day or a moment, as it is in the file.
     Time(String),
+    /// What `!!binary` stands for.
+    Bytes(Vec<u8>),
     List(Vec<Id>),
     Map(Vec<(Id, Id)>),
 }
@@ -184,7 +188,8 @@ impl Tree {
                         return Err(Error::Unsupported("the tree of this file merges maps with <<".into()).into());
                     }
                     let value = scalar(&text, style == ScalarStyle::Plain, tag.as_deref());
-                    nodes.push(Node { tag: name_of(tag.as_deref(), &mut tags), value });
+                    let tag = tag.as_deref().filter(|_| !matches!(value, Value::Bytes(_)));
+                    nodes.push(Node { tag: name_of(tag, &mut tags), value });
                     depths.push(Some(0));
                     outermost.push(nodes.len() - 1);
                     if anchor > 0 {
@@ -393,14 +398,21 @@ impl Tree {
         }
     }
 
-    /// What a path calls the item under this key.
+    /// What a path calls the item under this key: what `str(key)` is in Python.
     pub fn name(&self, key: Id) -> Cow<'_, str> {
         match &self.node(key).value {
             Value::Text(text) | Value::Long(text) | Value::Time(text) => text.into(),
             Value::Int(number) => number.to_string().into(),
-            Value::Bool(value) => value.to_string().into(),
-            Value::Float(number) => number.0.to_string().into(),
-            Value::Null | Value::List(_) | Value::Map(_) => "null".into(),
+            Value::Bool(value) => if *value { "True" } else { "False" }.into(),
+            Value::Float(number) => {
+                let text = format!("{:?}", number.0).to_lowercase();
+                match text.split_once('e').map(|(front, power)| (front, power.parse::<i32>())) {
+                    Some((front, Ok(power))) => format!("{front}e{power:+03}").into(),
+                    _ => text.into(),
+                }
+            }
+            Value::Bytes(bytes) => format!("b'{}'", bytes.escape_ascii()).into(),
+            Value::Null | Value::List(_) | Value::Map(_) => "None".into(),
         }
     }
 
@@ -484,12 +496,52 @@ fn scalar(text: &str, is_plain: bool, tag: Option<&Tag>) -> Value {
             other => other,
         },
         Some(Some("int" | "bool" | "null" | "timestamp")) => plain(text),
+        // A damaged one is a text with a tag.
+        Some(Some("binary")) => bytes_of(text).map_or_else(|| Value::Text(text.into()), Value::Bytes),
         None if is_plain => plain(text),
         // A constant is whatever it would be without its tag.
         Some(None) if is_plain && kind.as_deref().is_some_and(|kind| kind.starts_with(CONSTANT)) => plain(text),
         // Something with a tag of its own is whatever its reader makes of the text.
         _ => Value::Text(text.into()),
     }
+}
+
+/// The digits of base64.
+const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// What a text in base64 stands for. As in Python, whatever is no digit is left out, and nothing follows the end.
+fn bytes_of(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut bits, mut count, mut ends) = (0, 0, 0);
+    for byte in text.bytes() {
+        if let Some(digit) = DIGITS.iter().position(|digit| *digit == byte) {
+            (bits, count, ends) = (bits << 6 | digit as u32, count + 1, 0);
+            if count == 4 {
+                bytes.extend(&bits.to_be_bytes()[1..]);
+                (bits, count) = (0, 0);
+            }
+        } else if byte == b'=' && count >= 2 {
+            ends += 1;
+            if count + ends == 4 {
+                bytes.extend(&(bits << (6 * ends)).to_be_bytes()[1..count]);
+                return Some(bytes);
+            }
+        } else if !byte.is_ascii() {
+            return None;
+        }
+    }
+    (count == 0).then_some(bytes)
+}
+
+/// The text in base64 for these bytes.
+pub fn base64(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for part in bytes.chunks(3) {
+        let bits = part.iter().fold(0, |bits, byte| bits << 8 | usize::from(*byte)) << (8 * (3 - part.len()));
+        let digits = (0..4).map(|i| if i > part.len() { b'=' } else { DIGITS[bits >> (18 - 6 * i) & 63] });
+        text.extend(digits.map(char::from));
+    }
+    text
 }
 
 /// The two parts of a complex number, such as `(1.5-2j)`. The imaginary unit can also be an `i`.

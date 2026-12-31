@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use bolide_base::{Error, Result};
 
-use crate::tree::{Id, Tree, Value, plain};
+use crate::tree::{Id, Tree, Value, base64, plain};
 
 /// What the names of tags in the standard begin with. The file has `!` for it.
 pub const STANDARD: &str = "tag:stsci.edu:asdf/";
@@ -197,6 +197,8 @@ impl Text<'_> {
             Value::Int(number) => _ = write!(self.out, "{number}"),
             Value::Long(digits) | Value::Time(digits) => self.out.push_str(digits),
             Value::Float(number) => self.out.push_str(&float(number.0)),
+            Value::Bytes(bytes) if bytes.is_empty() => self.out.push_str("!!binary ''"),
+            Value::Bytes(bytes) => _ = write!(self.out, "!!binary {}", base64(bytes)),
             Value::Text(text) if is_word(text) => self.out.push_str(text),
             Value::Text(text) => quote(text, &mut self.out),
             Value::List(_) | Value::Map(_) => unreachable!("this has lines, or brackets"),

@@ -19,6 +19,7 @@ table = np.zeros(20, [("id", ">i8"), ("name", "S7"), ("place", "<f4", (2, 3)), (
 pixels = numbers((12, 10), "<f4")
 trees = {
     "image": {"a": pixels, "b": pixels.T, "c": pixels[::-2, 3:]},
+    "cube": {"a": np.asfortranarray(numbers((5, 9, 7), ">i2")), "b": np.asfortranarray(numbers((40, 60), "u1"))},
     "table": {"t": table, "m": np.ma.array(np.arange(9), mask=np.arange(9) > 5)},
 }
 with pytest.MonkeyPatch.context() as patch:
@@ -53,6 +54,8 @@ i: 'j'}
 k: !!omap
 - l: &l [*l]
 - m: 1
+n: {14.0: !!binary Q09OVkVSR0U=, 1.0e-7: !!binary "a b"}
+o: !!set {x, 3, 2.5}
 """
 head = "#ASDF 1.0.0\n#ASDF_STANDARD 1.6.0\n%YAML 1.1\n%TAG ! tag:stsci.edu:asdf/\n--- !core/asdf-1.1.0\n"
 (folder / "around").write_text(f"{head}{text}...\n")

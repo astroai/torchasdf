@@ -21,7 +21,7 @@ use super::{Dataset, File, Inner, plain};
 use crate::array::{Description, Field, Kind, Place, Type, dense, is_array};
 use crate::blocks::Codec;
 use crate::read::{Open, read_bytes, read_usual};
-use crate::tree::{COMPLEX, Float, Id, Node, Tree, Value, complex_text, is_time};
+use crate::tree::{COMPLEX, Float, Id, Node, SET, Tree, Value, complex_text, is_time};
 use crate::write::{Content, Document, NewBlock, Sink, append as append_rows};
 
 /// Lists in lists are not deeper than this, so that everybody can read them.
@@ -230,6 +230,9 @@ impl<'py> Builder<'py> {
             let value = Value::Text(object.extract()?);
             return Ok(self.node(value));
         }
+        if let Ok(bytes) = object.cast::<PyBytes>() {
+            return Ok(self.node(Value::Bytes(bytes.as_bytes().into())));
+        }
         if let Ok(number) = object.cast_exact::<PyComplex>() {
             let tag = Some(format!("{COMPLEX}1.0.0").into());
             let text = complex_text([number.real(), number.imag()]);
@@ -340,20 +343,17 @@ impl<'py> Builder<'py> {
             for item in object.call_method0("items")?.try_iter()? {
                 let (key, value): (Bound<'_, PyAny>, Bound<'_, PyAny>) = item?.extract()?;
                 let name = below(path, key.str()?.to_cow()?.as_ref());
-                let key = if key.is_instance_of::<PyString>() {
-                    Value::Text(key.extract()?)
-                } else if key.is_instance_of::<PyBool>() {
-                    Value::Bool(key.extract()?)
-                } else if let (true, Ok(number)) = (key.is_instance_of::<PyInt>(), key.extract()) {
-                    Value::Int(number)
-                } else {
-                    let text = format!("{name:?}: a key is a str, a bool or an int, and not {}", key.repr()?);
-                    return Err(PyTypeError::new_err(text));
-                };
+                let key = key_of(&key, &name)?;
                 let value = self.convert(&value, &name)?;
                 pairs.push((self.node(key), value));
             }
             Value::Map(pairs)
+        } else if object.is_instance_of::<PySet>() {
+            // A set has another order each time, and a file should not.
+            let mut keys = object.try_iter()?.map(|key| key_of(&key?, path)).collect::<PyResult<Vec<_>>>()?;
+            keys.sort_by_cached_key(|key| format!("{key:?}"));
+            let pairs = keys.into_iter().map(|key| (self.node(key), self.node(Value::Null))).collect();
+            return Ok(Some(self.tree.add(Node { tag: Some(SET.into()), value: Value::Map(pairs) })));
         } else if object.is_instance_of::<PyList>() || object.is_instance_of::<PyTuple>() {
             let mut items = vec![];
             for (i, item) in object.try_iter()?.enumerate() {
@@ -730,17 +730,28 @@ enum Taken<'py> {
     Unknown,
 }
 
+/// The key of a map, or something in a set, which is at `path`.
+fn key_of(key: &Bound<'_, PyAny>, path: &str) -> PyResult<Value> {
+    if key.is_instance_of::<PyString>() {
+        return Ok(Value::Text(key.extract()?));
+    }
+    if key.is_instance_of::<PyBool>() {
+        return Ok(Value::Bool(key.extract()?));
+    }
+    if key.is_instance_of::<PyInt>()
+        && let Ok(number) = key.extract()
+    {
+        return Ok(Value::Int(number));
+    }
+    let text = format!("{path:?}: a key, or a part of a set, is a str, a bool or an int, and not {}", key.repr()?);
+    Err(PyTypeError::new_err(text))
+}
+
 fn take<'py>(object: &Bound<'py, PyAny>, path: &str) -> PyResult<Taken<'py>> {
     let py = object.py();
-    for (class, instead) in [
-        (py.get_type::<PyBytes>(), "numpy.frombuffer(data, 'u1') makes an array of them"),
-        (py.get_type::<PyByteArray>(), "numpy.frombuffer(data, 'u1') makes an array of them"),
-        (py.get_type::<PySet>(), "sorted() makes a list of it"),
-    ] {
-        if object.is_instance(&class)? {
-            let text = format!("{path:?}: ASDF has no type for {}. {instead}", class.name()?);
-            return Err(PyTypeError::new_err(text));
-        }
+    if object.is_instance_of::<PyByteArray>() {
+        let text = format!("{path:?}: numpy.frombuffer(data, 'u1') makes an array of a bytearray, bytes(data) a value");
+        return Err(PyTypeError::new_err(text));
     }
     let mut memory = object.clone();
     let mut mask = None;

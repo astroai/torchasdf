@@ -142,6 +142,8 @@ def test_all_that_a_tree_can_have(tmp_path):
         "tuple": (1, "a"),
         "ordered": OrderedDict([("z", 1), ("a", 2)]),
         "long": ["a long text of several words"] * 20,
+        "bytes": [b"", b"a", b"ab", b"abc", bytes(range(256)) * 9, np.bytes_(b"abcd")],
+        "sets": [set(), {"b", "a", 3, True}],
     }
     torchasdf.write(tmp_path / "a.asdf", tree)
     found = read(tmp_path / "a.asdf")
@@ -479,8 +481,9 @@ def test_targets(tmp_path):
 @pytest.mark.parametrize(
     "value, error, what",
     [
-        (b"ab", TypeError, "frombuffer"),
-        ({1, 2}, TypeError, "sorted"),
+        (bytearray(b"ab"), TypeError, "frombuffer"),
+        ({1, 2.5}, TypeError, "key"),
+        ({b"ab": 1}, TypeError, "key"),
         (torch.ones(2, dtype=torch.bfloat16), TypeError, "bfloat16"),
         (torch.eye(3).to_sparse(), TypeError, "to_dense"),
         (np.array(["2020-01-01"], "M8[D]"), TypeError, "astropy"),
