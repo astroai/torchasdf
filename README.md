@@ -136,14 +136,15 @@ of 0) are an error. There is no change of a file in its place, apart from rows f
 ## What you can rely on
 
 - Numbers never change silently. The arrays of real files were compared bit by bit: 181 of an image, a mosaic and a
-  segmentation of Roman and 1,478 of 188 reference files of Webb and Roman with those of asdf, and all of 58 files of
+  segmentation of Roman and 1,500 of 198 reference files of Webb and Roman with those of asdf, and all of 58 files of
   Webb, of 22 kinds, with those of stdatamodels. The tests do so with files of all types, and with random ones that
   either library has written.
 - A damaged file gives an error, or the numbers that are in it. `file.check()` compares the blocks with their checksums.
 - One call reads one version of the file, also while another program writes to it. If the array has another shape or
   type since the file was opened, that is an error, and so is a copy from a file that has changed. Only Linux tells
   that a write over the bytes of a file is under way, so on macOS and Windows a read can have some of the old ones and
-  some of the new ones then. A new file in the place of the old one, as `write` makes it, is safe everywhere.
+  some of the new ones then. A new file in the place of the old one, as `write` makes it, is safe everywhere. Windows
+  can refuse that to other programs for a moment while somebody opens the old one, and they have to try again.
 - Files and datasets can go to other processes, so that they work in a `DataLoader` with workers.
 
 ## Install

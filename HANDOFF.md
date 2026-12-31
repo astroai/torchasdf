@@ -8,7 +8,7 @@ and writes, what it promises, and how to build and test it.
   [bolide](https://github.com/astroai/bolide) at `8ca5861c`.
 - **State.** Its tests pass on Linux with x86-64 and ARM, on macOS and on Windows. All arrays of these real files equal
   those of asdf and stdatamodels, bit by bit: an image, a mosaic and a segmentation of Roman, 58 files of Webb, of
-  22 kinds, and 188 reference files of both. Random files are the same whether asdf or torchasdf has written them, and
+  22 kinds, and 198 reference files of both. Random files are the same whether asdf or torchasdf has written them, and
   whichever reads them. It is not on PyPI.
 
 ## Decisions

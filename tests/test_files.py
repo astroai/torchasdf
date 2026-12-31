@@ -196,6 +196,16 @@ def test_a_file_that_changes(tmp_path):
         dataset[3]
 
 
+def replace(new, path):
+    """Windows can refuse this at the moment when somebody opens the old file, so there a program has to try again."""
+    for pause in [0.001 * 2**i for i in range(8)]:
+        try:
+            return os.replace(new, path)
+        except PermissionError:
+            time.sleep(pause)
+    os.replace(new, path)
+
+
 @pytest.mark.parametrize("packing", [None, "lz4"])
 def test_a_file_that_is_written_again_and_again(tmp_path, packing):
     path = tmp_path / "a.asdf"
@@ -211,7 +221,7 @@ def test_a_file_that_is_written_again_and_again(tmp_path, packing):
                 path.write_bytes(parts[i])
             else:
                 (tmp_path / "new").write_bytes(parts[i])
-                os.replace(tmp_path / "new", path)
+                replace(tmp_path / "new", path)
             time.sleep(0.05)
 
     thread = threading.Thread(target=change)
